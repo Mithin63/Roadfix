@@ -115,25 +115,43 @@ export interface IMaintenanceRecordDocument extends Document {
   id: string;
   customerId: string;
   vehicleId: string;
-  vehicleName: string;
-  lastServiceDate: string;
+  vehicleName?: string;
+  serviceType: string;
+  date: string;
   odometerKm: number;
-  nextDueKm: number;
-  isDueSoon: boolean;
-  notes: string;
+  cost?: number;
+  notes?: string;
+  reminderMonths?: number;
+  nextDueKm?: number;
+  nextDueDate?: string;
+  isDueSoon?: boolean;
 }
 
 const MaintenanceRecordSchema = new Schema<IMaintenanceRecordDocument>({
   id: { type: String, required: true, unique: true, index: true },
   customerId: { type: String, required: true, index: true },
-  vehicleId: { type: String, required: true },
-  vehicleName: { type: String, required: true },
-  lastServiceDate: { type: String, required: true },
+  vehicleId: { type: String, required: true, index: true },
+  vehicleName: { type: String, default: '' },
+  serviceType: { type: String, required: true },
+  date: { type: String, required: true },
   odometerKm: { type: Number, required: true },
-  nextDueKm: { type: Number, required: true },
-  isDueSoon: { type: Boolean, default: false },
-  notes: { type: String, default: '' }
-}, { timestamps: true });
+  cost: { type: Number, default: 0 },
+  notes: { type: String, default: '' },
+  reminderMonths: { type: Number, default: 6 },
+  nextDueKm: { type: Number },
+  nextDueDate: { type: String },
+  isDueSoon: { type: Boolean, default: false }
+}, {
+  timestamps: true,
+  toJSON: {
+    virtuals: true,
+    transform: (_doc, ret: any) => {
+      delete ret._id;
+      delete ret.__v;
+      return ret;
+    }
+  }
+});
 
 export const MaintenanceRecordModel = mongoose.model<IMaintenanceRecordDocument>('MaintenanceRecord', MaintenanceRecordSchema);
 
@@ -210,8 +228,12 @@ export const InvoiceModel = mongoose.model<IInvoiceDocument>('Invoice', InvoiceS
 export interface IPaymentDocument extends Document {
   id: string;
   bookingId: string;
+  customerId?: string;
+  mechanicId?: string;
   amount: number;
   method: 'upi' | 'card' | 'cash' | 'wallet';
+  upiId?: string;
+  cardLast4?: string;
   status: 'success' | 'failed' | 'pending';
   transactionRef: string;
   paidAt: string;
@@ -220,11 +242,25 @@ export interface IPaymentDocument extends Document {
 const PaymentSchema = new Schema<IPaymentDocument>({
   id: { type: String, required: true, unique: true, index: true },
   bookingId: { type: String, required: true, index: true },
+  customerId: { type: String },
+  mechanicId: { type: String },
   amount: { type: Number, required: true },
   method: { type: String, enum: ['upi', 'card', 'cash', 'wallet'], default: 'upi' },
+  upiId: { type: String },
+  cardLast4: { type: String },
   status: { type: String, enum: ['success', 'failed', 'pending'], default: 'success' },
   transactionRef: { type: String, required: true },
   paidAt: { type: String, default: () => new Date().toISOString() }
-}, { timestamps: true });
+}, {
+  timestamps: true,
+  toJSON: {
+    virtuals: true,
+    transform: (_doc, ret: any) => {
+      delete ret._id;
+      delete ret.__v;
+      return ret;
+    }
+  }
+});
 
 export const PaymentModel = mongoose.model<IPaymentDocument>('Payment', PaymentSchema);

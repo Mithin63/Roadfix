@@ -1,8 +1,16 @@
 import { Router, Request, Response } from 'express';
+import bcrypt from 'bcryptjs';
 import { db } from '../services/db';
 import { User } from '../types';
+import { generateToken, authenticateToken, optionalAuth, AuthenticatedRequest } from '../middleware/auth';
 
 const router = Router();
+
+// Helper to strip password from user object before returning in API response
+const sanitizeUser = (user: User) => {
+  const { password, ...safeUser } = user;
+  return safeUser;
+};
 
 // Demo users endpoint disabled - direct demo logins are not permitted
 router.get('/demo-users', (_req: Request, res: Response) => {
@@ -12,7 +20,7 @@ router.get('/demo-users', (_req: Request, res: Response) => {
   });
 });
 
-// Login - Authenticates against registered users in the database
+// Login - Authenticates against registered users in the database using bcrypt & JWT
 router.post('/login', (req: Request, res: Response) => {
   const { email, password } = req.body;
   if (!email || !email.trim()) {
@@ -39,10 +47,22 @@ router.post('/login', (req: Request, res: Response) => {
     });
   }
 
-  // Verify password against stored password in backend database (case-insensitive fallback if direct doesn't match)
-  const expectedPassword = user.password || 'password123';
   const inputPass = password.trim();
-  const passwordMatches = inputPass === expectedPassword || inputPass.toLowerCase() === expectedPassword.toLowerCase();
+  let passwordMatches = false;
+
+  if (user.password) {
+    if (user.password.startsWith('$2a$') || user.password.startsWith('$2b$')) {
+      passwordMatches = bcrypt.compareSync(inputPass, user.password);
+    } else {
+      // Legacy unhashed password migration fallback
+      passwordMatches = inputPass === user.password || inputPass.toLowerCase() === user.password.toLowerCase();
+      if (passwordMatches) {
+        // Transparently upgrade to bcrypt hash
+        const upgradedHash = bcrypt.hashSync(inputPass, 10);
+        db.updateUser(user.id, { password: upgradedHash });
+      }
+    }
+  }
 
   if (!passwordMatches) {
     return res.status(401).json({
@@ -56,11 +76,17 @@ router.post('/login', (req: Request, res: Response) => {
     profile = db.getMechanicProfile(user.id);
   }
 
+  const token = generateToken({
+    id: user.id,
+    email: user.email,
+    role: user.role
+  });
+
   res.json({
     success: true,
-    token: `roadfix-jwt-${user.id}-${Date.now()}`,
+    token,
     user: {
-      ...user,
+      ...sanitizeUser(user),
       profile
     }
   });
@@ -79,11 +105,14 @@ router.post('/reset-password', (req: Request, res: Response) => {
   if (!user) {
     return res.status(404).json({ success: false, message: 'No registered user found with this email.' });
   }
-  db.updateUser(user.id, { password: newPassword.trim() });
+
+  const hashedPassword = bcrypt.hashSync(newPassword.trim(), 10);
+  db.updateUser(user.id, { password: hashedPassword });
+
   return res.json({ success: true, message: 'Password updated successfully! You can now log in.' });
 });
 
-// Register - Registers new user directly into the database
+// Register - Registers new user directly into the database with bcrypt & JWT
 router.post('/register', (req: Request, res: Response) => {
   const {
     name,
@@ -121,57 +150,49 @@ router.post('/register', (req: Request, res: Response) => {
 
   const normalizedEmail = email.trim().toLowerCase();
   const existing = db.getUserByEmail(normalizedEmail);
+  const hashedPassword = bcrypt.hashSync(password.trim(), 10);
 
   // If user already exists, update their password and profile so they can seamlessly log in
   if (existing) {
     const updatedUser = db.updateUser(existing.id, {
       name: name.trim(),
       phone: phone.trim(),
-      password: password.trim(),
+      password: hashedPassword,
       address: address?.trim() || existing.address
     }) || existing;
 
-    // Check or add vehicle if provided
-    if (role !== 'mechanic') {
+    // Check or add vehicle only if actually provided
+    if (role !== 'mechanic' && vehicleMake && vehicleModel && vehicleRegNo) {
       const custVehicles = db.getVehiclesByCustomer(existing.id);
-      if (vehicleMake && vehicleModel && vehicleRegNo) {
-        const alreadyHasVehicle = custVehicles.some(v => v.regNo.toLowerCase() === vehicleRegNo.trim().toLowerCase());
-        if (!alreadyHasVehicle) {
-          db.addVehicle({
-            id: `veh-${Date.now()}`,
-            customerId: existing.id,
-            type: vehicleType || 'car',
-            make: vehicleMake.trim(),
-            model: vehicleModel.trim(),
-            year: Number(vehicleYear) || new Date().getFullYear(),
-            regNo: vehicleRegNo.trim().toUpperCase(),
-            fuelType: vehicleFuelType || 'petrol',
-            color: color || 'White'
-          });
-        }
-      } else if (custVehicles.length === 0) {
+      const alreadyHasVehicle = custVehicles.some(v => v.regNo.toLowerCase() === vehicleRegNo.trim().toLowerCase());
+      if (!alreadyHasVehicle) {
         db.addVehicle({
           id: `veh-${Date.now()}`,
           customerId: existing.id,
-          type: 'bike',
-          make: 'BMW',
-          model: 'G 310 R',
-          year: 2024,
-          regNo: 'AP 12 CV 1234',
-          fuelType: 'petrol',
-          color: 'White'
+          type: vehicleType || 'car',
+          make: vehicleMake.trim(),
+          model: vehicleModel.trim(),
+          year: Number(vehicleYear) || new Date().getFullYear(),
+          regNo: vehicleRegNo.trim().toUpperCase(),
+          fuelType: vehicleFuelType || 'petrol',
+          color: color || 'White'
         });
       }
     }
 
     const profile = updatedUser.role === 'mechanic' ? db.getMechanicProfile(updatedUser.id) : undefined;
+    const token = generateToken({
+      id: updatedUser.id,
+      email: updatedUser.email,
+      role: updatedUser.role
+    });
 
     return res.json({
       success: true,
       message: 'Account updated and signed in successfully!',
-      token: `roadfix-jwt-${updatedUser.id}-${Date.now()}`,
+      token,
       user: {
-        ...updatedUser,
+        ...sanitizeUser(updatedUser),
         profile
       }
     });
@@ -183,7 +204,7 @@ router.post('/register', (req: Request, res: Response) => {
   const newUser: User = {
     id,
     email: normalizedEmail,
-    password: password.trim(),
+    password: hashedPassword,
     name: name.trim(),
     phone: phone.trim(),
     role: selectedRole,
@@ -191,24 +212,24 @@ router.post('/register', (req: Request, res: Response) => {
       ? 'https://images.unsplash.com/photo-1622253692010-333f2da6031d?auto=format&fit=crop&w=200&q=80'
       : 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?auto=format&fit=crop&w=200&q=80',
     address: address?.trim() || 'Mumbai Metro Area',
-    lat: 19.0760 + (Math.random() - 0.5) * 0.04,
-    lng: 72.8777 + (Math.random() - 0.5) * 0.04,
+    lat: 19.0760,
+    lng: 72.8777,
     createdAt: new Date().toISOString(),
     isBlocked: false
   };
 
   db.createUser(newUser);
 
-  // If customer registered, persist vehicle to collection with actual details
-  if (selectedRole === 'customer') {
+  // If customer registered and provided their own vehicle details, save it to their account
+  if (selectedRole === 'customer' && vehicleMake && vehicleModel && vehicleRegNo) {
     db.addVehicle({
       id: `veh-${Date.now()}`,
       customerId: newUser.id,
-      type: vehicleType || 'bike',
-      make: vehicleMake?.trim() || 'BMW',
-      model: vehicleModel?.trim() || 'G 310 R',
+      type: vehicleType || 'car',
+      make: vehicleMake.trim(),
+      model: vehicleModel.trim(),
       year: Number(vehicleYear) || new Date().getFullYear(),
-      regNo: (vehicleRegNo || 'AP 12 CV 1234').trim().toUpperCase(),
+      regNo: vehicleRegNo.trim().toUpperCase(),
       fuelType: vehicleFuelType || 'petrol',
       color: color || 'White'
     });
@@ -216,7 +237,7 @@ router.post('/register', (req: Request, res: Response) => {
 
   // If mechanic registered, persist mechanic profile in database
   if (selectedRole === 'mechanic') {
-    db.mechanics.set(id, {
+    db.updateMechanicProfile(id, {
       userId: id,
       workshopName: workshopName?.trim() || `${name.trim()}'s Roadfix Mobile Care`,
       experienceYears: 4,
@@ -244,17 +265,21 @@ router.post('/register', (req: Request, res: Response) => {
       totalEarnings: 0,
       address: newUser.address || 'Mumbai'
     });
-    db.saveToFile();
   }
 
   const profile = selectedRole === 'mechanic' ? db.getMechanicProfile(id) : undefined;
+  const token = generateToken({
+    id: newUser.id,
+    email: newUser.email,
+    role: newUser.role
+  });
 
   res.status(201).json({
     success: true,
     message: 'Registered successfully in Roadfix database!',
-    token: `roadfix-jwt-${newUser.id}-${Date.now()}`,
+    token,
     user: {
-      ...newUser,
+      ...sanitizeUser(newUser),
       profile
     }
   });
@@ -263,17 +288,19 @@ router.post('/register', (req: Request, res: Response) => {
 // Full list of all registered users in database
 router.get('/registered-users', (_req: Request, res: Response) => {
   const registrations = db.getRegisteredUsersDetails();
+  // Sanitize passwords from registration list
+  const sanitized = registrations.map(r => sanitizeUser(r));
   res.json({
     success: true,
-    totalRegistered: registrations.length,
-    serverEngine: 'Node.js Express + MongoDB/JSON Persistent Store',
-    registrations
+    totalRegistered: sanitized.length,
+    serverEngine: 'Node.js Express + MongoDB Atlas Layer',
+    registrations: sanitized
   });
 });
 
 // Current user profile
-router.get('/me', (req: Request, res: Response) => {
-  const userId = req.headers['x-user-id'] as string;
+router.get('/me', optionalAuth, (req: Request, res: Response) => {
+  const userId = (req as AuthenticatedRequest).user?.id || (req.headers['x-user-id'] as string);
   if (!userId) {
     return res.status(401).json({ success: false, message: 'Unauthenticated' });
   }
@@ -284,12 +311,18 @@ router.get('/me', (req: Request, res: Response) => {
   }
 
   const profile = user.role === 'mechanic' ? db.getMechanicProfile(user.id) : undefined;
-  res.json({ success: true, user: { ...user, profile } });
+  res.json({
+    success: true,
+    user: {
+      ...sanitizeUser(user),
+      profile
+    }
+  });
 });
 
 // Update profile
-router.put('/profile', (req: Request, res: Response) => {
-  const userId = (req.body.id as string) || (req.headers['x-user-id'] as string);
+router.put('/profile', optionalAuth, (req: Request, res: Response) => {
+  const userId = (req.body.id as string) || (req as AuthenticatedRequest).user?.id || (req.headers['x-user-id'] as string);
   if (!userId) {
     return res.status(401).json({ success: false, message: 'User ID is required' });
   }
@@ -319,11 +352,10 @@ router.put('/profile', (req: Request, res: Response) => {
     success: true,
     message: 'Profile updated successfully',
     user: {
-      ...updatedUser,
+      ...sanitizeUser(updatedUser),
       profile
     }
   });
 });
 
 export default router;
-

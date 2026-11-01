@@ -27,7 +27,7 @@ export const AdminDashboard: React.FC = () => {
   const [stats, setStats] = useState<any | null>(null);
   const [usersList, setUsersList] = useState<User[]>([]);
   const [registrationsList, setRegistrationsList] = useState<any[]>([]);
-  const [serverEngine, setServerEngine] = useState<string>('Python 3.12 Backend');
+  const [serverEngine, setServerEngine] = useState<string>('Node.js Express + MongoDB Atlas Engine');
   const [mechanicsList, setMechanicsList] = useState<any[]>([]);
   const [bookingsList, setBookingsList] = useState<Booking[]>([]);
   const [complaintsList, setComplaintsList] = useState<Complaint[]>([]);
@@ -41,7 +41,7 @@ export const AdminDashboard: React.FC = () => {
       const [statsRes, usersRes, regsRes, mechsRes, bookingsRes, complaintsRes, catalogRes] = await Promise.all([
         api.getAdminStats(),
         api.getAdminUsers(),
-        api.getRegisteredUsers().catch(() => ({ registrations: [], serverEngine: 'Python 3.12' })),
+        api.getRegisteredUsers().catch(() => ({ registrations: [], serverEngine: 'Node.js Express + MongoDB Atlas' })),
         api.getMechanics(),
         api.getBookings(),
         api.getComplaints(),

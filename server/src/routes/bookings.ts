@@ -38,34 +38,52 @@ router.get('/:id', (req: Request, res: Response) => {
 });
 
 // Create new booking
-let bookingCounter = 130;
 router.post('/', (req: Request, res: Response) => {
   const {
     customerId,
-    mechanicId,
     vehicleId,
+    vehicleInfo,
     problemType,
+    serviceType,
     problemTypes,
     problemDescription,
+    notes,
     voiceNoteUrl,
     mediaUrls,
     customerLat,
     customerLng,
     customerAddress,
+    pickupLocation,
     aiDiagnosis
   } = req.body;
 
-  if (!customerId || !mechanicId || !vehicleId || (!problemType && (!problemTypes || problemTypes.length === 0)) || !customerLat || !customerLng) {
-    return res.status(400).json({ success: false, message: 'Missing required booking information' });
+  const resolvedLat = customerLat !== undefined ? Number(customerLat) : (pickupLocation?.latitude !== undefined ? Number(pickupLocation.latitude) : undefined);
+  const resolvedLng = customerLng !== undefined ? Number(customerLng) : (pickupLocation?.longitude !== undefined ? Number(pickupLocation.longitude) : undefined);
+  const resolvedAddress = customerAddress || pickupLocation?.address || 'Current Breakdown Location';
+  const resolvedProblem = problemType || serviceType || (problemTypes && problemTypes[0]) || 'flat_tire';
+  const resolvedDescription = problemDescription || notes || 'Roadside assistance requested';
+
+  let mechanicId = req.body.mechanicId;
+  if (!mechanicId) {
+    const allMechanics = db.getAllMechanics();
+    const available = allMechanics.filter(m => {
+      const prof = db.getMechanicProfile(m.id);
+      return prof ? prof.isOnline : true;
+    });
+    mechanicId = available.length > 0 ? available[0].id : (allMechanics.length > 0 ? allMechanics[0].id : 'mech-3');
   }
 
-  const resolvedProblemType = (problemType || (problemTypes && problemTypes[0]) || 'other') as BreakdownProblem;
-  const resolvedProblemTypes = Array.isArray(problemTypes) ? problemTypes : [resolvedProblemType];
+  if (!customerId || resolvedLat === undefined || resolvedLng === undefined) {
+    return res.status(400).json({ success: false, message: 'Missing required booking information: customerId and valid coordinates are required.' });
+  }
+
+  const resolvedProblemType = resolvedProblem as BreakdownProblem;
+  const resolvedProblemTypes = Array.isArray(problemTypes) && problemTypes.length > 0 ? problemTypes : [resolvedProblemType];
 
   let customer = db.getUser(customerId);
   let mechanic = db.getUser(mechanicId);
   let mechanicProfile = db.getMechanicProfile(mechanicId);
-  let vehicle = db.getVehicle(vehicleId);
+  let vehicle = vehicleId ? db.getVehicle(vehicleId) : undefined;
 
   // Defensive fallback for customer
   if (!customer) {
@@ -76,9 +94,9 @@ router.post('/', (req: Request, res: Response) => {
       email: 'customer@roadfix.com',
       role: 'customer',
       avatar: 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?auto=format&fit=crop&w=200&q=80',
-      address: customerAddress || 'Customer Breakdown Location',
-      lat: Number(customerLat),
-      lng: Number(customerLng),
+      address: resolvedAddress,
+      lat: resolvedLat,
+      lng: resolvedLng,
       createdAt: new Date().toISOString(),
       isBlocked: false
     };
@@ -100,8 +118,8 @@ router.post('/', (req: Request, res: Response) => {
         role: 'mechanic',
         avatar: 'https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?auto=format&fit=crop&w=200&q=80',
         address: 'Speedy Tyres & Battery Hub',
-        lat: Number(customerLat) + 0.015,
-        lng: Number(customerLng) + 0.012,
+        lat: resolvedLat + 0.015,
+        lng: resolvedLng + 0.012,
         createdAt: new Date().toISOString(),
         isBlocked: false
       };
@@ -112,49 +130,53 @@ router.post('/', (req: Request, res: Response) => {
     mechanicProfile = db.getMechanicProfile(mechanic.id) || (mechanic as any).profile;
   }
 
-  // Defensive fallback for vehicle
+  // Resolve vehicle: User's selected vehicle, or vehicleInfo from body, or user's registered vehicle
   if (!vehicle) {
     const userVehicles = db.getVehiclesByCustomer(customerId);
     if (userVehicles.length > 0) {
       vehicle = userVehicles[0];
+    } else if (vehicleInfo && vehicleInfo.make && vehicleInfo.model) {
+      vehicle = {
+        id: `veh-${Date.now()}`,
+        customerId,
+        type: vehicleInfo.type || 'car',
+        make: vehicleInfo.make,
+        model: vehicleInfo.model,
+        year: Number(vehicleInfo.year) || new Date().getFullYear(),
+        regNo: (vehicleInfo.regNo || vehicleInfo.licensePlate || 'PENDING').toUpperCase(),
+        fuelType: vehicleInfo.fuelType || 'petrol',
+        color: vehicleInfo.color || 'White',
+        lastServiceDate: new Date().toISOString().split('T')[0],
+        odometerKm: 10000
+      };
+      db.addVehicle(vehicle);
     } else {
       vehicle = {
-        id: vehicleId || `veh-${Date.now()}`,
+        id: `veh-${Date.now()}`,
         customerId,
-        type: 'bike',
-        make: 'BMW',
-        model: 'G 310 R',
-        year: 2024,
-        regNo: 'AP 12 CV 1234',
+        type: 'car',
+        make: 'General',
+        model: 'Vehicle',
+        year: new Date().getFullYear(),
+        regNo: 'ROADFIX-AUTO',
         fuelType: 'petrol',
         color: 'White',
         lastServiceDate: new Date().toISOString().split('T')[0],
-        odometerKm: 5000
+        odometerKm: 10000
       };
-      db.addVehicle(vehicle);
     }
   }
 
-  bookingCounter++;
-  const bookingId = `RR-2026-${String(bookingCounter).padStart(5, '0')}`;
+  const bookingId = db.getNextBookingId();
 
-  let mechLat = mechanicProfile?.currentLat || Number(customerLat);
-  let mechLng = mechanicProfile?.currentLng || Number(customerLng);
-  let distance = calculateDistanceKm(
-    Number(customerLat),
-    Number(customerLng),
+  const mechLat = mechanicProfile?.currentLat || resolvedLat;
+  const mechLng = mechanicProfile?.currentLng || resolvedLng;
+  const distance = calculateDistanceKm(
+    resolvedLat,
+    resolvedLng,
     mechLat,
     mechLng
   );
-
-  if (distance > 25) {
-    // Position mechanic 1.8km away from customer GPS for live telemetry
-    const angle = 0.8;
-    const localDist = 1.8;
-    mechLat = Number(customerLat) + (localDist / 111) * Math.cos(angle);
-    mechLng = Number(customerLng) + (localDist / (111 * Math.cos((Number(customerLat) * Math.PI) / 180))) * Math.sin(angle);
-    distance = localDist;
-  }
 
   const etaMinutes = Math.max(5, Math.round((distance / 22) * 60) + 5);
 
@@ -183,12 +205,12 @@ router.post('/', (req: Request, res: Response) => {
     },
     problemType: resolvedProblemType,
     problemTypes: resolvedProblemTypes,
-    problemDescription: problemDescription || 'Roadside breakdown assistance requested',
+    problemDescription: resolvedDescription,
     voiceNoteUrl,
     mediaUrls: Array.isArray(mediaUrls) ? mediaUrls : [],
-    customerLat: Number(customerLat),
-    customerLng: Number(customerLng),
-    customerAddress: customerAddress || 'Roadside Location',
+    customerLat: resolvedLat,
+    customerLng: resolvedLng,
+    customerAddress: resolvedAddress,
     mechanicLat: mechLat,
     mechanicLng: mechLng,
     status: 'requested',
@@ -201,8 +223,8 @@ router.post('/', (req: Request, res: Response) => {
     ],
     aiDiagnosis: aiDiagnosis || {
       id: `diag-${Date.now()}`,
-      problemType,
-      problemTitle: `${problemType.replace(/_/g, ' ').toUpperCase()}`,
+      problemType: resolvedProblemType,
+      problemTitle: `${(resolvedProblemType || 'breakdown').replace(/_/g, ' ').toUpperCase()}`,
       possibleCauses: ['Mechanical fatigue / electrical disruption'],
       severity: 'medium',
       recommendedService: 'Comprehensive On-Site Inspection',
@@ -233,10 +255,10 @@ router.post('/', (req: Request, res: Response) => {
   res.status(201).json({ success: true, booking: newBooking });
 });
 
-// Update booking status
-router.patch('/:id/status', (req: Request, res: Response) => {
+// Update booking status (supports both PATCH and PUT)
+const handleStatusUpdate = (req: Request, res: Response) => {
   const { id } = req.params;
-  const { status, note } = req.body;
+  const { status, note, mechanicLat, mechanicLng } = req.body;
 
   if (!status) {
     return res.status(400).json({ success: false, message: 'Status is required' });
@@ -247,8 +269,20 @@ router.patch('/:id/status', (req: Request, res: Response) => {
     return res.status(404).json({ success: false, message: 'Booking not found' });
   }
 
+  if (mechanicLat !== undefined && mechanicLng !== undefined) {
+    updated.mechanicLat = Number(mechanicLat);
+    updated.mechanicLng = Number(mechanicLng);
+    db.updateBooking(id, {
+      mechanicLat: Number(mechanicLat),
+      mechanicLng: Number(mechanicLng)
+    });
+  }
+
   res.json({ success: true, booking: updated });
-});
+};
+
+router.patch('/:id/status', handleStatusUpdate);
+router.put('/:id/status', handleStatusUpdate);
 
 // Add spare part to booking
 router.post('/:id/spare-parts', (req: Request, res: Response) => {

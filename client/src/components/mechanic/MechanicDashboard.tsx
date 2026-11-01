@@ -34,7 +34,32 @@ export const MechanicDashboard: React.FC<MechanicDashboardProps> = ({
   const [activeJob, setActiveJob] = useState<Booking | null>(null);
   const [completedJobs, setCompletedJobs] = useState<Booking[]>([]);
   const [reviews, setReviews] = useState<any[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(false);
+  const [gpsStatus, setGpsStatus] = useState<'idle' | 'detecting' | 'granted' | 'denied' | 'unavailable'>('idle');
+
+  const syncLocation = () => {
+    if (!navigator.geolocation) {
+      setGpsStatus('unavailable');
+      return;
+    }
+    setGpsStatus('detecting');
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        setGpsStatus('granted');
+        if (user) {
+          api.updateMechanicStatus(user.id, profile ? profile.isOnline : true, pos.coords.latitude, pos.coords.longitude).catch(() => {});
+        }
+      },
+      (err) => {
+        if (err.code === err.PERMISSION_DENIED) {
+          setGpsStatus('denied');
+        } else {
+          setGpsStatus('unavailable');
+        }
+      },
+      { timeout: 8000, enableHighAccuracy: true }
+    );
+  };
 
   const fetchMechanicData = async () => {
     if (!user) return;
@@ -68,6 +93,7 @@ export const MechanicDashboard: React.FC<MechanicDashboardProps> = ({
 
   useEffect(() => {
     fetchMechanicData();
+    syncLocation();
     const interval = setInterval(fetchMechanicData, 8000);
     return () => clearInterval(interval);
   }, [user]);
@@ -75,9 +101,23 @@ export const MechanicDashboard: React.FC<MechanicDashboardProps> = ({
   const handleToggleOnline = async () => {
     if (!user || !profile) return;
     const newStatus = !profile.isOnline;
+    let lat = profile.currentLat;
+    let lng = profile.currentLng;
+    if (newStatus && navigator.geolocation) {
+      try {
+        const pos = await new Promise<GeolocationPosition>((res, rej) =>
+          navigator.geolocation.getCurrentPosition(res, rej, { timeout: 4000, enableHighAccuracy: true })
+        );
+        lat = pos.coords.latitude;
+        lng = pos.coords.longitude;
+        setGpsStatus('granted');
+      } catch {
+        // preserve last known
+      }
+    }
     try {
-      await api.updateMechanicStatus(user.id, newStatus);
-      setProfile({ ...profile, isOnline: newStatus });
+      await api.updateMechanicStatus(user.id, newStatus, lat, lng);
+      setProfile({ ...profile, isOnline: newStatus, currentLat: lat, currentLng: lng });
     } catch (err) {
       console.error(err);
     }
@@ -85,7 +125,21 @@ export const MechanicDashboard: React.FC<MechanicDashboardProps> = ({
 
   const handleAcceptRequest = async (bookingId: string) => {
     try {
-      await api.updateBookingStatus(bookingId, 'accepted', 'Mechanic accepted service request');
+      let lat: number | undefined = undefined;
+      let lng: number | undefined = undefined;
+      if (navigator.geolocation) {
+        try {
+          const pos = await new Promise<GeolocationPosition>((res, rej) =>
+            navigator.geolocation.getCurrentPosition(res, rej, { timeout: 3000, enableHighAccuracy: true })
+          );
+          lat = pos.coords.latitude;
+          lng = pos.coords.longitude;
+          setGpsStatus('granted');
+        } catch {
+          // ignore
+        }
+      }
+      await api.updateBookingStatus(bookingId, 'accepted', 'Mechanic accepted service request', lat, lng);
       fetchMechanicData();
       onOpenJobScreen(bookingId);
     } catch (err) {
@@ -145,6 +199,18 @@ export const MechanicDashboard: React.FC<MechanicDashboardProps> = ({
             </div>
             <div className="text-[10px] text-[#94A3B8]">
               {profile?.isOnline ? 'Receiving emergency pings' : 'Requests will be rerouted'}
+            </div>
+            <div className="flex items-center gap-1.5 mt-1 justify-end">
+              <span className={`w-2 h-2 rounded-full ${
+                gpsStatus === 'granted' ? 'bg-emerald-400 animate-pulse' :
+                gpsStatus === 'detecting' ? 'bg-amber-400 animate-pulse' :
+                gpsStatus === 'denied' ? 'bg-rose-400' : 'bg-slate-500'
+              }`} />
+              <span className="text-[10px] text-slate-400 font-mono">
+                {gpsStatus === 'granted' ? 'Live GPS Active' :
+                 gpsStatus === 'detecting' ? 'Acquiring GPS...' :
+                 gpsStatus === 'denied' ? 'GPS Denied (Base)' : 'GPS Ready'}
+              </span>
             </div>
           </div>
           <button

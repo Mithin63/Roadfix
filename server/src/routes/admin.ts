@@ -40,22 +40,35 @@ router.get('/stats', (req: Request, res: Response) => {
     count
   }));
 
-  // Daily bookings trend (last 7 days simulated)
-  const dailyBookings = [
-    { date: '19 Sep', count: 12, revenue: 14200 },
-    { date: '20 Sep', count: 18, revenue: 21600 },
-    { date: '21 Sep', count: 15, revenue: 18400 },
-    { date: '22 Sep', count: 22, revenue: 27900 },
-    { date: '23 Sep', count: 19, revenue: 23100 },
-    { date: '24 Sep', count: 26, revenue: 32500 },
-    { date: '25 Sep', count: 31, revenue: 39800 }
-  ];
+  // Daily bookings trend calculated dynamically from actual database records
+  const now = new Date();
+  const dailyBookings: { date: string; count: number; revenue: number }[] = [];
+
+  for (let i = 6; i >= 0; i--) {
+    const d = new Date(now);
+    d.setDate(d.getDate() - i);
+    const dateStr = d.toISOString().split('T')[0];
+    const displayDate = d.toLocaleDateString('en-IN', { day: 'numeric', month: 'short' });
+
+    const dayBookings = bookings.filter(b => b.createdAt && b.createdAt.startsWith(dateStr));
+    const dayRevenue = dayBookings
+      .filter(b => b.status === 'payment_completed' || b.pricing?.isFinal)
+      .reduce((sum, b) => sum + (b.pricing?.total || 0), 0);
+
+    dailyBookings.push({
+      date: displayDate,
+      count: dayBookings.length,
+      revenue: dayRevenue
+    });
+  }
 
   res.json({
     success: true,
     stats: {
+      totalUsers: allUsers.length,
       totalCustomers: customers.length,
       totalMechanics: mechanics.length,
+      totalBookings: bookings.length,
       activeRequests,
       completedRepairs,
       totalRevenue,

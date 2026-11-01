@@ -75,9 +75,9 @@ const BookingSchema = new Schema<IBooking>(
     vehicleId: { type: String, required: true },
     vehicleInfo: {
       type: { type: String, default: 'car' },
-      make: { type: String, default: 'Hyundai' },
-      model: { type: String, default: 'Creta' },
-      regNo: { type: String, default: 'MH 02 EQ 8821' },
+      make: { type: String, required: true },
+      model: { type: String, required: true },
+      regNo: { type: String, required: true },
       fuelType: { type: String, default: 'petrol' }
     },
     problemType: { type: String, required: true },

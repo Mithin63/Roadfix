@@ -65,18 +65,33 @@ router.get('/:id', (req: Request, res: Response) => {
 // Update online status
 router.put('/:id/status', (req: Request, res: Response) => {
   const { id } = req.params;
-  const { isOnline, currentLat, currentLng } = req.body;
+  const { isOnline, currentLat, currentLng, lat, lng } = req.body;
+  const targetLat = currentLat !== undefined ? currentLat : lat;
+  const targetLng = currentLng !== undefined ? currentLng : lng;
 
   const updates: any = {};
   if (typeof isOnline === 'boolean') updates.isOnline = isOnline;
-  if (currentLat && currentLng) {
-    updates.currentLat = Number(currentLat);
-    updates.currentLng = Number(currentLng);
+  if (targetLat !== undefined && targetLng !== undefined) {
+    updates.currentLat = Number(targetLat);
+    updates.currentLng = Number(targetLng);
   }
 
   const updatedProfile = db.updateMechanicProfile(id, updates);
   if (!updatedProfile) {
     return res.status(404).json({ success: false, message: 'Mechanic profile not found' });
+  }
+
+  // Live GPS telemetry sync: Update any active bookings for this mechanic
+  if (targetLat !== undefined && targetLng !== undefined) {
+    const activeBookings = db.getBookingsByMechanic(id).filter(b =>
+      ['accepted', 'preparing_equipment', 'travelling', 'arrived', 'diagnosis_started', 'repair_in_progress'].includes(b.status)
+    );
+    for (const b of activeBookings) {
+      db.updateBooking(b.id, {
+        mechanicLat: Number(targetLat),
+        mechanicLng: Number(targetLng)
+      });
+    }
   }
 
   res.json({ success: true, profile: updatedProfile });

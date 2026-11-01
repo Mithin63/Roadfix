@@ -36,6 +36,7 @@ const UserSchema = new Schema<IUser>(
     toJSON: {
       virtuals: true,
       transform: (_doc, ret: any) => {
+        delete ret.password;
         delete ret._id;
         delete ret.__v;
         return ret;

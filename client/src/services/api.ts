@@ -105,6 +105,11 @@ export const api = {
     fetchJson<{ success: boolean; message: string }>(`/vehicles/${id}`, {
       method: 'DELETE'
     }),
+  updateVehicle: (id: string, updates: Partial<Vehicle>) =>
+    fetchJson<{ success: boolean; vehicle: Vehicle }>(`/vehicles/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify(updates)
+    }),
 
   // Mechanics
   getMechanics: (params?: { isOnline?: boolean; vehicleType?: string }) => {
@@ -152,10 +157,10 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload)
     }),
-  updateBookingStatus: (id: string, status: BookingStatus, note?: string) =>
+  updateBookingStatus: (id: string, status: BookingStatus, note?: string, mechanicLat?: number, mechanicLng?: number) =>
     fetchJson<{ success: boolean; booking: Booking }>(`/bookings/${id}/status`, {
       method: 'PATCH',
-      body: JSON.stringify({ status, note })
+      body: JSON.stringify({ status, note, mechanicLat, mechanicLng })
     }),
   addSparePart: (bookingId: string, part: SparePart) =>
     fetchJson<{ success: boolean; booking: Booking }>(`/bookings/${bookingId}/spare-parts`, {

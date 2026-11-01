@@ -1,7 +1,7 @@
 import express from 'express';
 import cors from 'cors';
 import dotenv from 'dotenv';
-import { connectMongoDB } from './config/database';
+import { connectMongoDB, isDatabaseConnected } from './config/database';
 
 import authRoutes from './routes/auth';
 import vehicleRoutes from './routes/vehicles';
@@ -54,11 +54,15 @@ import path from 'path';
 
 // Health check & database connection status
 app.get('/api/health', (_req, res) => {
+  const isConnected = isDatabaseConnected();
   res.json({
     status: 'ok',
     service: 'Roadfix API',
     version: '1.0.0',
-    database: 'MongoDB (Mongoose Schema Layer Connected)',
+    database: isConnected
+      ? 'MongoDB Atlas (Connected & Persistent)'
+      : 'MongoDB Atlas (Connecting / Offline Fallback Active)',
+    mongoConnected: isConnected,
     timestamp: new Date().toISOString()
   });
 });

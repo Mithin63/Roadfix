@@ -50,10 +50,14 @@ router.post('/', (req: Request, res: Response) => {
   const dueDate = new Date();
   dueDate.setMonth(dueDate.getMonth() + months);
 
+  const vehicle = db.getVehicle(vehicleId);
+  const vehicleName = vehicle ? `${vehicle.make} ${vehicle.model}` : req.body.vehicleName || 'Registered Vehicle';
+
   const newRecord: MaintenanceRecord = {
     id: `maint-${Date.now()}`,
     customerId,
     vehicleId,
+    vehicleName,
     serviceType,
     date: date || new Date().toISOString().split('T')[0],
     odometerKm: Number(odometerKm),
@@ -67,10 +71,13 @@ router.post('/', (req: Request, res: Response) => {
   db.addMaintenanceRecord(newRecord);
 
   // Update vehicle lastServiceDate and odometer
-  const vehicle = db.getVehicle(vehicleId);
   if (vehicle) {
     vehicle.lastServiceDate = newRecord.date;
     vehicle.odometerKm = newRecord.odometerKm;
+    db.updateVehicle(vehicleId, {
+      lastServiceDate: newRecord.date,
+      odometerKm: newRecord.odometerKm
+    });
   }
 
   res.status(201).json({ success: true, record: newRecord });

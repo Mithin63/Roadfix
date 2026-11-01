@@ -46,6 +46,8 @@ export const MechanicJobScreen: React.FC<MechanicJobScreenProps> = ({
   const [chargeDesc, setChargeDesc] = useState('');
   const [chargeAmount, setChargeAmount] = useState(0);
 
+  const [gpsActive, setGpsActive] = useState<boolean>(false);
+
   const fetchJob = async () => {
     try {
       setLoading(true);
@@ -67,9 +69,45 @@ export const MechanicJobScreen: React.FC<MechanicJobScreenProps> = ({
     return () => clearInterval(interval);
   }, [bookingId]);
 
+  // Genuine device GPS tracking while on active job
+  useEffect(() => {
+    if (!navigator.geolocation || !booking || ['payment_completed', 'cancelled'].includes(booking.status)) return;
+
+    const watchId = navigator.geolocation.watchPosition(
+      (pos) => {
+        setGpsActive(true);
+        const { latitude, longitude } = pos.coords;
+        api.updateMechanicStatus(booking.mechanicId, true, latitude, longitude).catch(() => {});
+      },
+      (err) => {
+        setGpsActive(false);
+        console.warn('Mechanic GPS telemetry signal note:', err.message);
+      },
+      { enableHighAccuracy: true, maximumAge: 10000, timeout: 15000 }
+    );
+
+    return () => {
+      navigator.geolocation.clearWatch(watchId);
+    };
+  }, [booking?.id, booking?.status]);
+
   const handleUpdateStatus = async (newStatus: BookingStatus, note?: string) => {
     try {
-      const res = await api.updateBookingStatus(bookingId, newStatus, note);
+      let lat: number | undefined = undefined;
+      let lng: number | undefined = undefined;
+      if (navigator.geolocation) {
+        try {
+          const pos = await new Promise<GeolocationPosition>((resolve, reject) => {
+            navigator.geolocation.getCurrentPosition(resolve, reject, { timeout: 3000, enableHighAccuracy: true });
+          });
+          lat = pos.coords.latitude;
+          lng = pos.coords.longitude;
+          setGpsActive(true);
+        } catch {
+          // ignore error
+        }
+      }
+      const res = await api.updateBookingStatus(bookingId, newStatus, note, lat, lng);
       setBooking(res.booking);
     } catch (err) {
       console.error(err);
@@ -146,6 +184,14 @@ export const MechanicJobScreen: React.FC<MechanicJobScreenProps> = ({
               </span>
               <span className="text-xs uppercase font-bold px-2 py-0.5 rounded bg-[#080D1C] text-[#94A3B8] border border-[#1E2C48] font-heading">
                 {booking.status.replace(/_/g, ' ')}
+              </span>
+              <span className={`text-[10px] uppercase font-bold px-2 py-0.5 rounded border flex items-center gap-1 font-mono ${
+                gpsActive
+                  ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-400'
+                  : 'bg-slate-800 border-slate-700 text-slate-400'
+              }`}>
+                <span className={`w-1.5 h-1.5 rounded-full ${gpsActive ? 'bg-emerald-400 animate-pulse' : 'bg-slate-500'}`} />
+                {gpsActive ? 'GPS Live' : 'GPS Standby'}
               </span>
             </div>
             <h2 className="text-lg font-extrabold text-[#F1F5F9] font-heading mt-1">

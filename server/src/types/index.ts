@@ -275,6 +275,7 @@ export interface MaintenanceRecord {
   id: string;
   customerId: string;
   vehicleId: string;
+  vehicleName?: string;
   serviceType: string;
   date: string;
   odometerKm: number;
