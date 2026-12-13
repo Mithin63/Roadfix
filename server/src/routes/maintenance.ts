@@ -1,20 +1,23 @@
-import { Router, Request, Response } from 'express';
+import { Router, Response } from 'express';
 import { db } from '../services/db';
 import { MaintenanceRecord } from '../types';
+import { authenticateToken, AuthenticatedRequest } from '../middleware/auth';
 
 const router = Router();
 
-// Get maintenance records for a customer
-router.get('/', (req: Request, res: Response) => {
-  const customerId = (req.query.customerId as string) || (req.headers['x-user-id'] as string);
-  if (!customerId) {
-    return res.status(400).json({ success: false, message: 'customerId is required' });
+// Get maintenance records for authenticated customer (or admin)
+router.get('/', authenticateToken, (req: AuthenticatedRequest, res: Response) => {
+  const caller = req.user!;
+  const requestedCustomerId = req.query.customerId as string | undefined;
+
+  if (requestedCustomerId && requestedCustomerId !== caller.id && caller.role !== 'admin') {
+    return res.status(403).json({ success: false, message: 'Forbidden: Cannot access another customer\'s maintenance records.' });
   }
 
+  const customerId = caller.role === 'admin' && requestedCustomerId ? requestedCustomerId : caller.id;
   const records = db.getMaintenanceByCustomer(customerId);
   const vehicles = db.getVehiclesByCustomer(customerId);
 
-  // Generate reminders based on odometer and dates
   const reminders = vehicles.map(v => {
     const vRecords = records.filter(r => r.vehicleId === v.id);
     const lastRecord = vRecords[vRecords.length - 1];
@@ -39,18 +42,29 @@ router.get('/', (req: Request, res: Response) => {
 });
 
 // Add maintenance record
-router.post('/', (req: Request, res: Response) => {
-  const { customerId, vehicleId, serviceType, date, odometerKm, cost, notes, reminderMonths } = req.body;
+router.post('/', authenticateToken, (req: AuthenticatedRequest, res: Response) => {
+  const caller = req.user!;
+  const { customerId: bodyCustomerId, vehicleId, serviceType, date, odometerKm, cost, notes, reminderMonths } = req.body;
 
-  if (!customerId || !vehicleId || !serviceType || !odometerKm) {
+  if (bodyCustomerId && bodyCustomerId !== caller.id && caller.role !== 'admin') {
+    return res.status(403).json({ success: false, message: 'Forbidden: Cannot add maintenance record for another customer.' });
+  }
+
+  const customerId = caller.role === 'admin' && bodyCustomerId ? bodyCustomerId : caller.id;
+
+  if (!vehicleId || !serviceType || !odometerKm) {
     return res.status(400).json({ success: false, message: 'Missing required maintenance record fields' });
+  }
+
+  const vehicle = db.getVehicle(vehicleId);
+  if (vehicle && vehicle.customerId !== customerId && caller.role !== 'admin') {
+    return res.status(403).json({ success: false, message: 'Forbidden: Vehicle does not belong to your account.' });
   }
 
   const months = Number(reminderMonths) || 6;
   const dueDate = new Date();
   dueDate.setMonth(dueDate.getMonth() + months);
 
-  const vehicle = db.getVehicle(vehicleId);
   const vehicleName = vehicle ? `${vehicle.make} ${vehicle.model}` : req.body.vehicleName || 'Registered Vehicle';
 
   const newRecord: MaintenanceRecord = {
@@ -70,10 +84,7 @@ router.post('/', (req: Request, res: Response) => {
 
   db.addMaintenanceRecord(newRecord);
 
-  // Update vehicle lastServiceDate and odometer
   if (vehicle) {
-    vehicle.lastServiceDate = newRecord.date;
-    vehicle.odometerKm = newRecord.odometerKm;
     db.updateVehicle(vehicleId, {
       lastServiceDate: newRecord.date,
       odometerKm: newRecord.odometerKm

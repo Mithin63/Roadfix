@@ -1,11 +1,12 @@
-import { Router, Request, Response } from 'express';
+import { Router, Response } from 'express';
 import { db } from '../services/db';
 import { Review } from '../types';
+import { authenticateToken, AuthenticatedRequest } from '../middleware/auth';
 
 const router = Router();
 
 // Get reviews
-router.get('/', (req: Request, res: Response) => {
+router.get('/', authenticateToken, (req: AuthenticatedRequest, res: Response) => {
   const { mechanicId } = req.query;
   if (mechanicId) {
     const reviews = db.getReviewsByMechanic(mechanicId as string);
@@ -16,11 +17,12 @@ router.get('/', (req: Request, res: Response) => {
   res.json({ success: true, reviews });
 });
 
-// Submit review
-router.post('/', (req: Request, res: Response) => {
+// Submit review (booking customer or admin)
+router.post('/', authenticateToken, (req: AuthenticatedRequest, res: Response) => {
+  const caller = req.user!;
   const {
     bookingId,
-    customerId,
+    customerId: bodyCustomerId,
     mechanicId,
     overallRating,
     responseTimeRating,
@@ -30,10 +32,20 @@ router.post('/', (req: Request, res: Response) => {
     comment
   } = req.body;
 
-  if (!bookingId || !customerId || !mechanicId || !overallRating) {
+  if (!bookingId || !mechanicId || !overallRating) {
     return res.status(400).json({ success: false, message: 'Missing required review fields' });
   }
 
+  const booking = db.getBooking(bookingId);
+  if (booking && caller.role !== 'admin' && booking.customerId !== caller.id) {
+    return res.status(403).json({ success: false, message: 'Forbidden: Only the booking customer can submit a review.' });
+  }
+
+  if (bodyCustomerId && bodyCustomerId !== caller.id && caller.role !== 'admin') {
+    return res.status(403).json({ success: false, message: 'Forbidden: Cannot submit a review as another customer.' });
+  }
+
+  const customerId = caller.role === 'admin' && bodyCustomerId ? bodyCustomerId : caller.id;
   const customer = db.getUser(customerId);
 
   const review: Review = {

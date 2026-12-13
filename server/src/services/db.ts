@@ -1,7 +1,9 @@
 import fs from 'fs';
 import path from 'path';
+import mongoose from 'mongoose';
 import {
   User,
+  UserRole,
   MechanicProfile,
   Vehicle,
   Booking,
@@ -44,6 +46,7 @@ import {
 } from '../models';
 
 const DATA_DIR = path.join(__dirname, '..', '..', 'data');
+const BACKUP_DIR = path.join(DATA_DIR, 'backups');
 if (!fs.existsSync(DATA_DIR)) {
   try {
     fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -53,6 +56,50 @@ if (!fs.existsSync(DATA_DIR)) {
 }
 const DB_FILE_PATH = path.join(DATA_DIR, 'database_store.json');
 const LEGACY_DB_PATH = path.join(__dirname, '..', 'data', 'database_store.json');
+
+export const ACTIVE_BOOKING_STATUSES: BookingStatus[] = [
+  'requested',
+  'accepted',
+  'preparing_equipment',
+  'en_route',
+  'travelling',
+  'arrived',
+  'diagnosis_started',
+  'in_progress',
+  'repair_in_progress'
+];
+
+export const TERMINAL_BOOKING_STATUSES: BookingStatus[] = [
+  'completed',
+  'repair_completed',
+  'payment_completed',
+  'cancelled'
+];
+
+export const VALID_STATUS_TRANSITIONS: Record<BookingStatus, BookingStatus[]> = {
+  requested: ['accepted', 'cancelled'],
+  accepted: ['preparing_equipment', 'en_route', 'travelling', 'arrived', 'cancelled'],
+  preparing_equipment: ['en_route', 'travelling', 'arrived', 'cancelled'],
+  en_route: ['arrived', 'cancelled'],
+  travelling: ['arrived', 'cancelled'],
+  arrived: ['diagnosis_started', 'in_progress', 'repair_in_progress', 'completed', 'repair_completed', 'cancelled'],
+  diagnosis_started: ['in_progress', 'repair_in_progress', 'completed', 'repair_completed', 'cancelled'],
+  in_progress: ['completed', 'repair_completed', 'payment_completed', 'cancelled'],
+  repair_in_progress: ['completed', 'repair_completed', 'payment_completed', 'cancelled'],
+  completed: ['payment_completed'],
+  repair_completed: ['completed', 'payment_completed'],
+  payment_completed: [],
+  cancelled: []
+};
+
+export function isValidBookingStatus(status: string): status is BookingStatus {
+  return Object.prototype.hasOwnProperty.call(VALID_STATUS_TRANSITIONS, status);
+}
+
+export function isValidStatusTransition(from: BookingStatus, to: BookingStatus): boolean {
+  const allowed = VALID_STATUS_TRANSITIONS[from] || [];
+  return allowed.includes(to);
+}
 
 // Haversine formula to compute great-circle distance between two coordinates in km
 export function calculateDistanceKm(lat1: number, lon1: number, lat2: number, lon2: number): number {
@@ -80,8 +127,62 @@ class DatabaseStore {
   public chatMessages: Map<string, ChatMessage[]> = new Map(); // bookingId -> messages
   public maintenanceRecords: Map<string, MaintenanceRecord> = new Map();
   public emergencyContacts: Map<string, EmergencyContact> = new Map();
+  private lastMongoWriteError: string | null = null;
 
   constructor() {
+    this.init();
+  }
+
+  public getLastMongoWriteError(): string | null {
+    return this.lastMongoWriteError;
+  }
+
+  private persistToMongo(operation: string, fn: () => Promise<any>): void {
+    if (mongoose.connection.readyState !== 1) {
+      return;
+    }
+    fn()
+      .then(() => {
+        this.lastMongoWriteError = null;
+      })
+      .catch((err: any) => {
+        const safeMsg = (err?.message || 'MongoDB write failed')
+          .replace(/mongodb(\+srv)?:\/\/[^\s'"]+/gi, 'mongodb://<redacted>');
+        this.lastMongoWriteError = `${operation}: ${safeMsg}`;
+        console.error(`[DatabaseStore] MongoDB persistence failed (${operation}):`, safeMsg);
+      });
+  }
+
+  public createBackupSnapshot(reason: string = 'manual'): string | null {
+    try {
+      if (!fs.existsSync(DB_FILE_PATH)) return null;
+      if (!fs.existsSync(BACKUP_DIR)) {
+        fs.mkdirSync(BACKUP_DIR, { recursive: true });
+      }
+      const ts = new Date().toISOString().replace(/[:.]/g, '-');
+      const backupPath = path.join(BACKUP_DIR, `database_store_${reason}_${ts}.json`);
+      fs.copyFileSync(DB_FILE_PATH, backupPath);
+      return backupPath;
+    } catch (err: any) {
+      console.error('[DatabaseStore] Backup snapshot failed:', err?.message);
+      return null;
+    }
+  }
+
+  public reloadFromDisk(): void {
+    this.users.clear();
+    this.mechanics.clear();
+    this.vehicles.clear();
+    this.bookings.clear();
+    this.payments.clear();
+    this.invoices.clear();
+    this.reviews.clear();
+    this.complaints.clear();
+    this.notifications.clear();
+    this.chatMessages.clear();
+    this.maintenanceRecords.clear();
+    this.emergencyContacts.clear();
+    this.lastBookingSeq = 0;
     this.init();
   }
 
@@ -115,21 +216,41 @@ class DatabaseStore {
         EmergencyContactModel.find({}).lean()
       ]);
 
+      // Push any local-only records (created offline) to MongoDB before overwriting memory
+      const mongoUserIds = new Set((mongoUsers || []).map((u: any) => u.id));
+      for (const localUser of this.users.values()) {
+        if (!mongoUserIds.has(localUser.id)) {
+          await UserModel.findOneAndUpdate({ id: localUser.id }, localUser, { upsert: true }).catch(() => {});
+        }
+      }
+      const mongoBookingIds = new Set((mongoBookings || []).map((b: any) => b.id));
+      for (const localBooking of this.bookings.values()) {
+        if (!mongoBookingIds.has(localBooking.id)) {
+          await BookingModel.findOneAndUpdate({ id: localBooking.id }, localBooking, { upsert: true }).catch(() => {});
+        }
+      }
+      const mongoVehicleIds = new Set((mongoVehicles || []).map((v: any) => v.id));
+      for (const localVehicle of this.vehicles.values()) {
+        if (!mongoVehicleIds.has(localVehicle.id)) {
+          await VehicleModel.findOneAndUpdate({ id: localVehicle.id }, localVehicle, { upsert: true }).catch(() => {});
+        }
+      }
+
       if (mongoUsers && mongoUsers.length > 0) {
         mongoUsers.forEach((u: any) => this.users.set(u.id, u));
-        console.log(`[DatabaseStore] Synced ${mongoUsers.length} users from MongoDB Atlas.`);
+        console.log(`[DatabaseStore] Synced ${mongoUsers.length} users from MongoDB.`);
       }
       if (mongoMechanics && mongoMechanics.length > 0) {
         mongoMechanics.forEach((m: any) => this.mechanics.set(m.userId, m));
-        console.log(`[DatabaseStore] Synced ${mongoMechanics.length} mechanic profiles from MongoDB Atlas.`);
+        console.log(`[DatabaseStore] Synced ${mongoMechanics.length} mechanic profiles from MongoDB.`);
       }
       if (mongoVehicles && mongoVehicles.length > 0) {
         mongoVehicles.forEach((v: any) => this.vehicles.set(v.id, v));
-        console.log(`[DatabaseStore] Synced ${mongoVehicles.length} vehicles from MongoDB Atlas.`);
+        console.log(`[DatabaseStore] Synced ${mongoVehicles.length} vehicles from MongoDB.`);
       }
       if (mongoBookings && mongoBookings.length > 0) {
         mongoBookings.forEach((b: any) => this.bookings.set(b.id, b));
-        console.log(`[DatabaseStore] Synced ${mongoBookings.length} bookings from MongoDB Atlas.`);
+        console.log(`[DatabaseStore] Synced ${mongoBookings.length} bookings from MongoDB.`);
       }
       if (mongoPayments && mongoPayments.length > 0) {
         mongoPayments.forEach((p: any) => this.payments.set(p.id, p));
@@ -157,15 +278,16 @@ class DatabaseStore {
       }
       if (mongoMaintenance && mongoMaintenance.length > 0) {
         mongoMaintenance.forEach((m: any) => this.maintenanceRecords.set(m.id, m));
-        console.log(`[DatabaseStore] Synced ${mongoMaintenance.length} maintenance records from MongoDB Atlas.`);
+        console.log(`[DatabaseStore] Synced ${mongoMaintenance.length} maintenance records from MongoDB.`);
       }
       if (mongoEmergency && mongoEmergency.length > 0) {
         mongoEmergency.forEach((e: any) => this.emergencyContacts.set(e.id, e));
       }
 
       this.saveToFile();
-    } catch (err) {
-      console.error('[DatabaseStore] Error syncing from MongoDB Atlas:', err);
+    } catch (err: any) {
+      this.lastMongoWriteError = err?.message || 'syncFromMongoDB error';
+      console.error('[DatabaseStore] Error syncing from MongoDB:', err?.message || err);
     }
   }
 
@@ -311,10 +433,11 @@ class DatabaseStore {
   getRegisteredUsersDetails(): any[] {
     const list: any[] = [];
     this.users.forEach((u) => {
+      const { password: _pw, ...safeUser } = u;
       const vehicles = this.getVehiclesByCustomer(u.id);
       const mechanicProfile = u.role === 'mechanic' ? this.getMechanicProfile(u.id) : undefined;
       list.push({
-        ...u,
+        ...safeUser,
         vehicles,
         mechanicProfile
       });
@@ -327,8 +450,9 @@ class DatabaseStore {
     this.users.set(user.id, user);
     this.saveToFile();
 
-    // Async sync with MongoDB if connected
-    UserModel.findOneAndUpdate({ id: user.id }, user, { upsert: true, new: true }).catch(() => {});
+    this.persistToMongo('createUser', () =>
+      UserModel.findOneAndUpdate({ id: user.id }, user, { upsert: true, returnDocument: 'after' })
+    );
     return user;
   }
 
@@ -339,8 +463,9 @@ class DatabaseStore {
     this.users.set(id, updated);
     this.saveToFile();
 
-    // Async sync with MongoDB if connected
-    UserModel.findOneAndUpdate({ id }, updated, { upsert: true }).catch(() => {});
+    this.persistToMongo('updateUser', () =>
+      UserModel.findOneAndUpdate({ id }, updated, { upsert: true, returnDocument: 'after' })
+    );
     return updated;
   }
 
@@ -349,12 +474,13 @@ class DatabaseStore {
     return this.mechanics.get(userId);
   }
 
-  getAllMechanics(): (User & { profile: MechanicProfile })[] {
-    const res: (User & { profile: MechanicProfile })[] = [];
+  getAllMechanics(): (Omit<User, 'password'> & { profile: MechanicProfile })[] {
+    const res: (Omit<User, 'password'> & { profile: MechanicProfile })[] = [];
     this.mechanics.forEach((profile, userId) => {
       const user = this.users.get(userId);
       if (user && !user.isBlocked) {
-        res.push({ ...user, profile });
+        const { password: _pw, ...safeUser } = user;
+        res.push({ ...safeUser, profile });
       }
     });
     return res;
@@ -362,13 +488,40 @@ class DatabaseStore {
 
   updateMechanicProfile(userId: string, updates: Partial<MechanicProfile>): MechanicProfile | undefined {
     const existing = this.mechanics.get(userId);
-    if (!existing) return undefined;
-    const updated = { ...existing, ...updates };
+    if (!existing && !updates.workshopName) return undefined;
+    const base: MechanicProfile = existing || {
+      userId,
+      workshopName: updates.workshopName || 'Roadfix Mobile Care',
+      experienceYears: 1,
+      rating: 5.0,
+      reviewCount: 0,
+      isVerified: false,
+      verificationDocs: {
+        idProof: 'Pending',
+        drivingLicense: 'Pending',
+        status: 'pending'
+      },
+      skills: [],
+      supportedVehicleTypes: ['car', 'bike', 'scooter'],
+      equipment: [],
+      isOnline: true,
+      serviceRadiusKm: 15,
+      hourlyRate: 300,
+      baseServiceFee: 150,
+      currentLat: 19.0760,
+      currentLng: 72.8777,
+      totalRepairs: 0,
+      todayEarnings: 0,
+      totalEarnings: 0,
+      address: 'India'
+    };
+    const updated = { ...base, ...updates, userId };
     this.mechanics.set(userId, updated);
     this.saveToFile();
 
-    // Async sync with MongoDB if connected
-    MechanicProfileModel.findOneAndUpdate({ userId }, updated, { upsert: true }).catch(() => {});
+    this.persistToMongo('updateMechanicProfile', () =>
+      MechanicProfileModel.findOneAndUpdate({ userId }, updated, { upsert: true, returnDocument: 'after' })
+    );
     return updated;
   }
 
@@ -385,8 +538,9 @@ class DatabaseStore {
     this.vehicles.set(vehicle.id, vehicle);
     this.saveToFile();
 
-    // Async sync with MongoDB if connected
-    VehicleModel.findOneAndUpdate({ id: vehicle.id }, vehicle, { upsert: true }).catch(() => {});
+    this.persistToMongo('addVehicle', () =>
+      VehicleModel.findOneAndUpdate({ id: vehicle.id }, vehicle, { upsert: true, returnDocument: 'after' })
+    );
     return vehicle;
   }
 
@@ -394,7 +548,7 @@ class DatabaseStore {
     const res = this.vehicles.delete(id);
     if (res) {
       this.saveToFile();
-      VehicleModel.deleteOne({ id }).catch(() => {});
+      this.persistToMongo('deleteVehicle', () => VehicleModel.deleteOne({ id }));
     }
     return res;
   }
@@ -405,7 +559,9 @@ class DatabaseStore {
     const updated = { ...existing, ...updates };
     this.vehicles.set(id, updated);
     this.saveToFile();
-    VehicleModel.findOneAndUpdate({ id }, updated, { upsert: true }).catch(() => {});
+    this.persistToMongo('updateVehicle', () =>
+      VehicleModel.findOneAndUpdate({ id }, updated, { upsert: true, returnDocument: 'after' })
+    );
     return updated;
   }
 
@@ -445,6 +601,30 @@ class DatabaseStore {
     return this.getAllBookings().filter(b => b.mechanicId === mechanicId);
   }
 
+  getActiveBookingForMechanic(mechanicId: string, excludeBookingId?: string): Booking | undefined {
+    const busyStatuses: BookingStatus[] = [
+      'accepted',
+      'preparing_equipment',
+      'en_route',
+      'travelling',
+      'arrived',
+      'diagnosis_started',
+      'in_progress',
+      'repair_in_progress'
+    ];
+    return this.getBookingsByMechanic(mechanicId).find(
+      b => b.id !== excludeBookingId && busyStatuses.includes(b.status)
+    );
+  }
+
+  findDuplicateActiveBooking(customerId: string, vehicleId?: string): Booking | undefined {
+    return this.getBookingsByCustomer(customerId).find(b => {
+      if (!ACTIVE_BOOKING_STATUSES.includes(b.status)) return false;
+      if (vehicleId && b.vehicleId && b.vehicleId !== vehicleId) return false;
+      return true;
+    });
+  }
+
   createBooking(booking: Booking): Booking {
     this.bookings.set(booking.id, booking);
 
@@ -458,7 +638,9 @@ class DatabaseStore {
       timestamp: booking.createdAt
     };
     this.chatMessages.set(booking.id, [initialChat]);
-    ChatMessageModel.findOneAndUpdate({ id: initialChat.id }, initialChat, { upsert: true }).catch(() => {});
+    this.persistToMongo('createInitialChat', () =>
+      ChatMessageModel.findOneAndUpdate({ id: initialChat.id }, initialChat, { upsert: true, returnDocument: 'after' })
+    );
 
     // Send notification to mechanic
     this.addNotification({
@@ -473,43 +655,60 @@ class DatabaseStore {
     });
 
     this.saveToFile();
-    BookingModel.findOneAndUpdate({ id: booking.id }, booking, { upsert: true, new: true }).catch(() => {});
+    this.persistToMongo('createBooking', () =>
+      BookingModel.findOneAndUpdate({ id: booking.id }, booking, { upsert: true, returnDocument: 'after' })
+    );
     return booking;
   }
 
   updateBooking(id: string, updates: Partial<Booking>): Booking | undefined {
     const existing = this.bookings.get(id);
     if (!existing) return undefined;
-    const updated = { ...existing, ...updates };
+    const updated = { ...existing, ...updates, updatedAt: new Date().toISOString() };
     this.bookings.set(id, updated);
     this.saveToFile();
-    BookingModel.findOneAndUpdate({ id }, updated, { upsert: true, new: true }).catch(() => {});
+    this.persistToMongo('updateBooking', () =>
+      BookingModel.findOneAndUpdate({ id }, updated, { upsert: true, returnDocument: 'after' })
+    );
     return updated;
   }
 
-  updateBookingStatus(id: string, status: BookingStatus, note?: string): Booking | undefined {
+  updateBookingStatus(
+    id: string,
+    status: BookingStatus,
+    note?: string,
+    actor?: { id?: string; role?: UserRole | 'system' }
+  ): Booking | undefined {
     const booking = this.bookings.get(id);
     if (!booking) return undefined;
 
+    if (!isValidStatusTransition(booking.status, status)) {
+      throw new Error(`Invalid booking status transition from '${booking.status}' to '${status}'.`);
+    }
+
+    const now = new Date().toISOString();
     booking.status = status;
+    booking.updatedAt = now;
     booking.timeline.push({
       status,
-      timestamp: new Date().toISOString(),
-      note: note || `Status updated to ${status.replace(/_/g, ' ')}`
+      timestamp: now,
+      note: note || `Status updated to ${status.replace(/_/g, ' ')}`,
+      updatedBy: actor?.id,
+      actorRole: actor?.role || 'system'
     });
 
-    if (status === 'repair_completed' || status === 'payment_completed') {
-      booking.completedAt = new Date().toISOString();
+    if (status === 'completed' || status === 'repair_completed' || status === 'payment_completed') {
+      booking.completedAt = now;
     }
 
     // Add chat alert for status
     this.addChatMessage(id, {
-      id: `msg-${Date.now()}`,
+      id: `msg-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
       bookingId: id,
       senderId: 'system',
       senderRole: 'system',
       text: `Status update: ${status.replace(/_/g, ' ').toUpperCase()}${note ? ` - ${note}` : ''}`,
-      timestamp: new Date().toISOString()
+      timestamp: now
     });
 
     // Notify customer
@@ -517,16 +716,18 @@ class DatabaseStore {
       id: `notif-${Date.now()}-c`,
       userId: booking.customerId,
       title: `Update on Booking ${booking.id}`,
-      message: `Mechanic updated job status: ${status.replace(/_/g, ' ')}`,
+      message: `Job status updated to ${status.replace(/_/g, ' ')}`,
       type: 'info',
       bookingId: booking.id,
       read: false,
-      createdAt: new Date().toISOString()
+      createdAt: now
     });
 
     this.bookings.set(id, booking);
     this.saveToFile();
-    BookingModel.findOneAndUpdate({ id }, booking, { upsert: true }).catch(() => {});
+    this.persistToMongo('updateBookingStatus', () =>
+      BookingModel.findOneAndUpdate({ id }, booking, { upsert: true, returnDocument: 'after' })
+    );
     return booking;
   }
 
@@ -543,10 +744,13 @@ class DatabaseStore {
       booking.pricing.labour +
       booking.pricing.parts +
       booking.pricing.additionalCharges;
+    booking.updatedAt = new Date().toISOString();
 
     this.bookings.set(bookingId, booking);
     this.saveToFile();
-    BookingModel.findOneAndUpdate({ id: bookingId }, booking, { upsert: true }).catch(() => {});
+    this.persistToMongo('addSparePartToBooking', () =>
+      BookingModel.findOneAndUpdate({ id: bookingId }, booking, { upsert: true, returnDocument: 'after' })
+    );
     return booking;
   }
 
@@ -555,7 +759,7 @@ class DatabaseStore {
     if (!booking) return undefined;
 
     booking.additionalCharges.push(charge);
-    // Don't add to total until customer approves
+    booking.updatedAt = new Date().toISOString();
 
     // Notify customer to approve
     this.addNotification({
@@ -571,7 +775,9 @@ class DatabaseStore {
 
     this.bookings.set(bookingId, booking);
     this.saveToFile();
-    BookingModel.findOneAndUpdate({ id: bookingId }, booking, { upsert: true }).catch(() => {});
+    this.persistToMongo('addAdditionalChargeToBooking', () =>
+      BookingModel.findOneAndUpdate({ id: bookingId }, booking, { upsert: true, returnDocument: 'after' })
+    );
     return booking;
   }
 
@@ -594,10 +800,13 @@ class DatabaseStore {
       booking.pricing.labour +
       booking.pricing.parts +
       booking.pricing.additionalCharges;
+    booking.updatedAt = new Date().toISOString();
 
     this.bookings.set(bookingId, booking);
     this.saveToFile();
-    BookingModel.findOneAndUpdate({ id: bookingId }, booking, { upsert: true }).catch(() => {});
+    this.persistToMongo('approveAdditionalCharge', () =>
+      BookingModel.findOneAndUpdate({ id: bookingId }, booking, { upsert: true, returnDocument: 'after' })
+    );
     return booking;
   }
 
@@ -605,8 +814,8 @@ class DatabaseStore {
     const booking = this.bookings.get(bookingId);
     if (!booking) return undefined;
 
-    if (workNotes) booking.workPerformed = workNotes;
-    if (diagnosisNotes) booking.mechanicDiagnosisNotes = diagnosisNotes;
+    if (workNotes !== undefined) booking.workPerformed = workNotes;
+    if (diagnosisNotes !== undefined) booking.mechanicDiagnosisNotes = diagnosisNotes;
 
     booking.pricing = { ...booking.pricing, ...pricingUpdates };
     booking.pricing.total =
@@ -615,10 +824,13 @@ class DatabaseStore {
       booking.pricing.labour +
       booking.pricing.parts +
       booking.pricing.additionalCharges;
+    booking.updatedAt = new Date().toISOString();
 
     this.bookings.set(bookingId, booking);
     this.saveToFile();
-    BookingModel.findOneAndUpdate({ id: bookingId }, booking, { upsert: true }).catch(() => {});
+    this.persistToMongo('updateBookingPricing', () =>
+      BookingModel.findOneAndUpdate({ id: bookingId }, booking, { upsert: true, returnDocument: 'after' })
+    );
     return booking;
   }
 
@@ -634,19 +846,37 @@ class DatabaseStore {
   createInvoice(invoice: Invoice): Invoice {
     this.invoices.set(invoice.invoiceNumber, invoice);
     this.saveToFile();
-    InvoiceModel.findOneAndUpdate({ invoiceNumber: invoice.invoiceNumber }, invoice, { upsert: true }).catch(() => {});
+    this.persistToMongo('createInvoice', () =>
+      InvoiceModel.findOneAndUpdate({ invoiceNumber: invoice.invoiceNumber }, invoice, { upsert: true, returnDocument: 'after' })
+    );
     return invoice;
   }
 
   createPayment(payment: Payment): Payment {
     this.payments.set(payment.id, payment);
-    PaymentModel.findOneAndUpdate({ id: payment.id }, payment, { upsert: true }).catch(() => {});
+    this.persistToMongo('createPayment', () =>
+      PaymentModel.findOneAndUpdate({ id: payment.id }, payment, { upsert: true, returnDocument: 'after' })
+    );
 
     // Mark booking payment completed
     const booking = this.bookings.get(payment.bookingId);
     if (booking) {
-      this.updateBookingStatus(payment.bookingId, 'payment_completed', `Payment of ₹${payment.amount} settled via ${payment.method.toUpperCase()}`);
       booking.pricing.isFinal = true;
+      if (isValidStatusTransition(booking.status, 'payment_completed')) {
+        this.updateBookingStatus(
+          payment.bookingId,
+          'payment_completed',
+          `Payment of ₹${payment.amount} settled via ${payment.method.toUpperCase()}`,
+          { id: payment.customerId, role: 'customer' }
+        );
+      } else {
+        booking.status = 'payment_completed';
+        booking.completedAt = new Date().toISOString();
+        this.bookings.set(booking.id, booking);
+        this.persistToMongo('finalizeBookingPayment', () =>
+          BookingModel.findOneAndUpdate({ id: booking.id }, booking, { upsert: true, returnDocument: 'after' })
+        );
+      }
 
       // Update mechanic earnings
       const mechProfile = this.mechanics.get(booking.mechanicId);
@@ -655,7 +885,9 @@ class DatabaseStore {
         mechProfile.totalEarnings += payment.amount;
         mechProfile.totalRepairs += 1;
         this.mechanics.set(booking.mechanicId, mechProfile);
-        MechanicProfileModel.findOneAndUpdate({ userId: booking.mechanicId }, mechProfile, { upsert: true }).catch(() => {});
+        this.persistToMongo('updateMechanicEarnings', () =>
+          MechanicProfileModel.findOneAndUpdate({ userId: booking.mechanicId }, mechProfile, { upsert: true, returnDocument: 'after' })
+        );
       }
 
       // Generate invoice
@@ -686,7 +918,9 @@ class DatabaseStore {
         paidAt: payment.paidAt
       };
       this.invoices.set(inv.invoiceNumber, inv);
-      InvoiceModel.findOneAndUpdate({ invoiceNumber: inv.invoiceNumber }, inv, { upsert: true }).catch(() => {});
+      this.persistToMongo('createInvoiceForPayment', () =>
+        InvoiceModel.findOneAndUpdate({ invoiceNumber: inv.invoiceNumber }, inv, { upsert: true, returnDocument: 'after' })
+      );
     }
     this.saveToFile();
     return payment;
@@ -703,7 +937,9 @@ class DatabaseStore {
 
   addReview(review: Review): Review {
     this.reviews.set(review.id, review);
-    ReviewModel.findOneAndUpdate({ id: review.id }, review, { upsert: true }).catch(() => {});
+    this.persistToMongo('addReview', () =>
+      ReviewModel.findOneAndUpdate({ id: review.id }, review, { upsert: true, returnDocument: 'after' })
+    );
 
     // Update mechanic average rating
     const mechReviews = this.getReviewsByMechanic(review.mechanicId);
@@ -713,7 +949,9 @@ class DatabaseStore {
       profile.rating = Math.round(avg * 10) / 10;
       profile.reviewCount = mechReviews.length;
       this.mechanics.set(review.mechanicId, profile);
-      MechanicProfileModel.findOneAndUpdate({ userId: review.mechanicId }, profile, { upsert: true }).catch(() => {});
+      this.persistToMongo('updateMechanicRating', () =>
+        MechanicProfileModel.findOneAndUpdate({ userId: review.mechanicId }, profile, { upsert: true, returnDocument: 'after' })
+      );
     }
 
     this.saveToFile();
@@ -730,7 +968,9 @@ class DatabaseStore {
   addNotification(notification: Notification): Notification {
     this.notifications.set(notification.id, notification);
     this.saveToFile();
-    NotificationModel.findOneAndUpdate({ id: notification.id }, notification, { upsert: true }).catch(() => {});
+    this.persistToMongo('addNotification', () =>
+      NotificationModel.findOneAndUpdate({ id: notification.id }, notification, { upsert: true, returnDocument: 'after' })
+    );
     return notification;
   }
 
@@ -740,7 +980,9 @@ class DatabaseStore {
     notif.read = true;
     this.notifications.set(id, notif);
     this.saveToFile();
-    NotificationModel.findOneAndUpdate({ id }, { read: true }).catch(() => {});
+    this.persistToMongo('markNotificationAsRead', () =>
+      NotificationModel.findOneAndUpdate({ id }, { read: true }, { returnDocument: 'after' })
+    );
     return true;
   }
 
@@ -754,7 +996,9 @@ class DatabaseStore {
     list.push(message);
     this.chatMessages.set(bookingId, list);
     this.saveToFile();
-    ChatMessageModel.findOneAndUpdate({ id: message.id }, message, { upsert: true }).catch(() => {});
+    this.persistToMongo('addChatMessage', () =>
+      ChatMessageModel.findOneAndUpdate({ id: message.id }, message, { upsert: true, returnDocument: 'after' })
+    );
     return message;
   }
 
@@ -766,7 +1010,9 @@ class DatabaseStore {
   addMaintenanceRecord(record: MaintenanceRecord): MaintenanceRecord {
     this.maintenanceRecords.set(record.id, record);
     this.saveToFile();
-    MaintenanceRecordModel.findOneAndUpdate({ id: record.id }, record, { upsert: true }).catch(() => {});
+    this.persistToMongo('addMaintenanceRecord', () =>
+      MaintenanceRecordModel.findOneAndUpdate({ id: record.id }, record, { upsert: true, returnDocument: 'after' })
+    );
     return record;
   }
 
@@ -778,7 +1024,9 @@ class DatabaseStore {
   addEmergencyContact(contact: EmergencyContact): EmergencyContact {
     this.emergencyContacts.set(contact.id, contact);
     this.saveToFile();
-    EmergencyContactModel.findOneAndUpdate({ id: contact.id }, contact, { upsert: true }).catch(() => {});
+    this.persistToMongo('addEmergencyContact', () =>
+      EmergencyContactModel.findOneAndUpdate({ id: contact.id }, contact, { upsert: true, returnDocument: 'after' })
+    );
     return contact;
   }
 
@@ -786,7 +1034,7 @@ class DatabaseStore {
     const res = this.emergencyContacts.delete(id);
     if (res) {
       this.saveToFile();
-      EmergencyContactModel.deleteOne({ id }).catch(() => {});
+      this.persistToMongo('deleteEmergencyContact', () => EmergencyContactModel.deleteOne({ id }));
     }
     return res;
   }
@@ -799,7 +1047,9 @@ class DatabaseStore {
   createComplaint(complaint: Complaint): Complaint {
     this.complaints.set(complaint.id, complaint);
     this.saveToFile();
-    ComplaintModel.findOneAndUpdate({ id: complaint.id }, complaint, { upsert: true }).catch(() => {});
+    this.persistToMongo('createComplaint', () =>
+      ComplaintModel.findOneAndUpdate({ id: complaint.id }, complaint, { upsert: true, returnDocument: 'after' })
+    );
     return complaint;
   }
 
@@ -810,7 +1060,9 @@ class DatabaseStore {
     if (resolutionNote) comp.resolutionNote = resolutionNote;
     this.complaints.set(id, comp);
     this.saveToFile();
-    ComplaintModel.findOneAndUpdate({ id }, comp, { upsert: true }).catch(() => {});
+    this.persistToMongo('updateComplaintStatus', () =>
+      ComplaintModel.findOneAndUpdate({ id }, comp, { upsert: true, returnDocument: 'after' })
+    );
     return comp;
   }
 }

@@ -22,7 +22,6 @@ const API_BASE = rawApiUrl
 
 async function fetchJson<T>(url: string, options: RequestInit = {}): Promise<T> {
   const token = localStorage.getItem('roadfix_token') || localStorage.getItem('roadrescue_token');
-  const userId = localStorage.getItem('roadfix_user_id') || localStorage.getItem('roadrescue_user_id');
 
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
@@ -30,7 +29,10 @@ async function fetchJson<T>(url: string, options: RequestInit = {}): Promise<T> 
   };
 
   if (token) headers['Authorization'] = `Bearer ${token}`;
-  if (userId) headers['x-user-id'] = userId;
+
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    throw new Error('You appear to be offline. Please check your internet connection and retry.');
+  }
 
   let res: Response;
   try {
@@ -38,8 +40,8 @@ async function fetchJson<T>(url: string, options: RequestInit = {}): Promise<T> 
       ...options,
       headers
     });
-  } catch (netErr: any) {
-    throw new Error('Could not connect to Roadfix backend server. Please verify the server is running on port 5000.');
+  } catch {
+    throw new Error('Could not reach Roadfix server. Please verify your internet connection or server availability.');
   }
 
   const text = await res.text();
@@ -82,10 +84,17 @@ export const api = {
       serverEngine: string;
       registrations: any[];
     }>('/auth/registered-users'),
-  resetPassword: (email: string, newPassword: string) =>
+  getHealth: () => fetchJson<{
+    status: string;
+    database: string;
+    mongoConnected: boolean;
+    persistenceMode: string;
+    warning?: string | null;
+  }>('/health'),
+  resetPassword: (email: string, newPassword: string, phone?: string) =>
     fetchJson<{ success: boolean; message: string }>('/auth/reset-password', {
       method: 'POST',
-      body: JSON.stringify({ email, newPassword })
+      body: JSON.stringify({ email, newPassword, phone })
     }),
   updateProfile: (payload: any) =>
     fetchJson<{ success: boolean; message: string; user: User }>('/auth/profile', {
@@ -112,10 +121,14 @@ export const api = {
     }),
 
   // Mechanics
-  getMechanics: (params?: { isOnline?: boolean; vehicleType?: string }) => {
+  getMechanics: (params?: { isOnline?: boolean; vehicleType?: string; customerLat?: number; customerLng?: number }) => {
     const q = new URLSearchParams();
     if (params?.isOnline) q.append('isOnline', 'true');
     if (params?.vehicleType) q.append('vehicleType', params.vehicleType);
+    if (params?.customerLat !== undefined && params?.customerLng !== undefined) {
+      q.append('customerLat', String(params.customerLat));
+      q.append('customerLng', String(params.customerLng));
+    }
     return fetchJson<{ success: boolean; mechanics: any[] }>(`/mechanics?${q.toString()}`);
   },
   getMechanic: (id: string) => fetchJson<{ success: boolean; mechanic: any }>(`/mechanics/${id}`),
@@ -126,15 +139,30 @@ export const api = {
     problemType?: string;
     problemTypes?: string[];
     requiredEquipment: string[];
+    maxRadiusKm?: number;
   }) =>
-    fetchJson<{ success: boolean; matches: MechanicMatchResult[] }>('/mechanics/match', {
+    fetchJson<{
+      success: boolean;
+      matches: MechanicMatchResult[];
+      fallbackApplied?: boolean;
+      fallbackReason?: string;
+      suggestions?: string[];
+      counts?: { totalMechanics: number; onlineMechanics: number; busyMechanics: number; suitableMechanics: number };
+    }>('/mechanics/match', {
       method: 'POST',
       body: JSON.stringify(payload)
     }),
-  updateMechanicStatus: (id: string, isOnline: boolean, currentLat?: number, currentLng?: number) =>
+  updateMechanicStatus: (
+    id: string,
+    isOnline: boolean,
+    currentLat?: number,
+    currentLng?: number,
+    accuracy?: number,
+    gpsDisconnected?: boolean
+  ) =>
     fetchJson<{ success: boolean; profile: any }>(`/mechanics/${id}/status`, {
       method: 'PUT',
-      body: JSON.stringify({ isOnline, currentLat, currentLng })
+      body: JSON.stringify({ isOnline, currentLat, currentLng, accuracy, gpsDisconnected })
     }),
   updateMechanicProfile: (id: string, updates: any) =>
     fetchJson<{ success: boolean; profile: any }>(`/mechanics/${id}/profile`, {
@@ -157,10 +185,22 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload)
     }),
-  updateBookingStatus: (id: string, status: BookingStatus, note?: string, mechanicLat?: number, mechanicLng?: number) =>
+  updateBookingStatus: (
+    id: string,
+    status: BookingStatus,
+    note?: string,
+    mechanicLat?: number,
+    mechanicLng?: number,
+    confirmedEquipment?: string[]
+  ) =>
     fetchJson<{ success: boolean; booking: Booking }>(`/bookings/${id}/status`, {
       method: 'PATCH',
-      body: JSON.stringify({ status, note, mechanicLat, mechanicLng })
+      body: JSON.stringify({ status, note, mechanicLat, mechanicLng, confirmedEquipment })
+    }),
+  confirmBookingEquipment: (bookingId: string, confirmedItems: string[], acknowledgeMissing: boolean = false) =>
+    fetchJson<{ success: boolean; booking: Booking }>(`/bookings/${bookingId}/confirm-equipment`, {
+      method: 'POST',
+      body: JSON.stringify({ confirmedItems, acknowledgeMissing })
     }),
   addSparePart: (bookingId: string, part: SparePart) =>
     fetchJson<{ success: boolean; booking: Booking }>(`/bookings/${bookingId}/spare-parts`, {

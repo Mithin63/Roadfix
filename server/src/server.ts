@@ -1,7 +1,7 @@
 import express from 'express';
 import cors from 'cors';
 import dotenv from 'dotenv';
-import { connectMongoDB, isDatabaseConnected } from './config/database';
+import { connectMongoDB, isDatabaseConnected, getDatabaseStatus } from './config/database';
 
 import authRoutes from './routes/auth';
 import vehicleRoutes from './routes/vehicles';
@@ -52,17 +52,23 @@ app.use('/api/notifications', notificationRoutes);
 import fs from 'fs';
 import path from 'path';
 
-// Health check & database connection status
+// Health check & database connection status (truthful persistence reporting)
 app.get('/api/health', (_req, res) => {
-  const isConnected = isDatabaseConnected();
+  const dbStatus = getDatabaseStatus();
   res.json({
     status: 'ok',
     service: 'Roadfix API',
     version: '1.0.0',
-    database: isConnected
-      ? 'MongoDB Atlas (Connected & Persistent)'
-      : 'MongoDB Atlas (Connecting / Offline Fallback Active)',
-    mongoConnected: isConnected,
+    database: dbStatus.mongoConnected
+      ? 'MongoDB Connected & Persistent'
+      : 'Temporary Local JSON Fallback (MongoDB Disconnected)',
+    mongoConnected: dbStatus.mongoConnected,
+    persistenceMode: dbStatus.persistenceMode,
+    isPermanent: dbStatus.isPermanent,
+    uriConfigured: dbStatus.uriConfigured,
+    uriSource: dbStatus.uriSource,
+    warning: dbStatus.warning,
+    lastDbError: dbStatus.lastError || dbStatus.lastWriteError || null,
     timestamp: new Date().toISOString()
   });
 });

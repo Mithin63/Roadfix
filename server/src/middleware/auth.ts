@@ -1,6 +1,7 @@
 import { Request, Response, NextFunction } from 'express';
 import jwt from 'jsonwebtoken';
 import { db } from '../services/db';
+import { User } from '../types';
 
 export const JWT_SECRET = process.env.JWT_SECRET || 'roadfix-super-secret-jwt-key-2026';
 
@@ -13,6 +14,11 @@ export interface AuthenticatedUser {
 export interface AuthenticatedRequest extends Request {
   user?: AuthenticatedUser;
 }
+
+export const sanitizeUser = <T extends Partial<User>>(user: T): Omit<T, 'password'> => {
+  const { password: _password, ...safe } = user;
+  return safe;
+};
 
 export const generateToken = (user: { id: string; email: string; role: string }): string => {
   return jwt.sign(
@@ -33,50 +39,42 @@ export const authenticateToken = (
 ) => {
   const authHeader = req.headers['authorization'];
   const token = authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
-  const headerUserId = req.headers['x-user-id'] as string;
 
-  if (token) {
-    try {
-      const decoded = jwt.verify(token, JWT_SECRET) as AuthenticatedUser;
-      req.user = decoded;
-      return next();
-    } catch (err: any) {
-      // If token expired or invalid, check if x-user-id matches a registered user in db
-      if (headerUserId) {
-        const fallbackUser = db.getUser(headerUserId);
-        if (fallbackUser && !fallbackUser.isBlocked) {
-          req.user = {
-            id: fallbackUser.id,
-            email: fallbackUser.email,
-            role: fallbackUser.role
-          };
-          return next();
-        }
-      }
+  if (!token) {
+    return res.status(401).json({
+      success: false,
+      message: 'Authentication required. Please sign in to access this resource.'
+    });
+  }
+
+  try {
+    const decoded = jwt.verify(token, JWT_SECRET) as AuthenticatedUser;
+    const dbUser = db.getUser(decoded.id);
+    if (!dbUser) {
       return res.status(401).json({
         success: false,
-        message: 'Invalid or expired authentication session. Please sign in again.'
+        message: 'Authenticated account no longer exists. Please sign in again.'
       });
     }
-  }
-
-  // Fallback to x-user-id for backward compatibility
-  if (headerUserId) {
-    const user = db.getUser(headerUserId);
-    if (user && !user.isBlocked) {
-      req.user = {
-        id: user.id,
-        email: user.email,
-        role: user.role
-      };
-      return next();
+    if (dbUser.isBlocked) {
+      return res.status(403).json({
+        success: false,
+        message: 'This account has been suspended by administration.'
+      });
     }
-  }
 
-  return res.status(401).json({
-    success: false,
-    message: 'Authentication required. Please sign in to access this resource.'
-  });
+    req.user = {
+      id: dbUser.id,
+      email: dbUser.email,
+      role: dbUser.role
+    };
+    return next();
+  } catch {
+    return res.status(401).json({
+      success: false,
+      message: 'Invalid or expired authentication session. Please sign in again.'
+    });
+  }
 };
 
 export const optionalAuth = (
@@ -86,23 +84,20 @@ export const optionalAuth = (
 ) => {
   const authHeader = req.headers['authorization'];
   const token = authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
-  const headerUserId = req.headers['x-user-id'] as string;
 
   if (token) {
     try {
       const decoded = jwt.verify(token, JWT_SECRET) as AuthenticatedUser;
-      req.user = decoded;
+      const dbUser = db.getUser(decoded.id);
+      if (dbUser && !dbUser.isBlocked) {
+        req.user = {
+          id: dbUser.id,
+          email: dbUser.email,
+          role: dbUser.role
+        };
+      }
     } catch {
-      // Ignore token decode error for optional auth
-    }
-  } else if (headerUserId) {
-    const user = db.getUser(headerUserId);
-    if (user) {
-      req.user = {
-        id: user.id,
-        email: user.email,
-        role: user.role
-      };
+      // Ignore invalid token for optional auth
     }
   }
   next();

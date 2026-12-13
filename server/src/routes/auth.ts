@@ -1,16 +1,18 @@
 import { Router, Request, Response } from 'express';
 import bcrypt from 'bcryptjs';
 import { db } from '../services/db';
+import { getDatabaseStatus } from '../config/database';
 import { User } from '../types';
-import { generateToken, authenticateToken, optionalAuth, AuthenticatedRequest } from '../middleware/auth';
+import {
+  generateToken,
+  authenticateToken,
+  requireRole,
+  sanitizeUser,
+  AuthenticatedRequest
+} from '../middleware/auth';
+import { validateCoordinates } from '../services/routingService';
 
 const router = Router();
-
-// Helper to strip password from user object before returning in API response
-const sanitizeUser = (user: User) => {
-  const { password, ...safeUser } = user;
-  return safeUser;
-};
 
 // Demo users endpoint disabled - direct demo logins are not permitted
 router.get('/demo-users', (_req: Request, res: Response) => {
@@ -55,9 +57,8 @@ router.post('/login', (req: Request, res: Response) => {
       passwordMatches = bcrypt.compareSync(inputPass, user.password);
     } else {
       // Legacy unhashed password migration fallback
-      passwordMatches = inputPass === user.password || inputPass.toLowerCase() === user.password.toLowerCase();
+      passwordMatches = inputPass === user.password;
       if (passwordMatches) {
-        // Transparently upgrade to bcrypt hash
         const upgradedHash = bcrypt.hashSync(inputPass, 10);
         db.updateUser(user.id, { password: upgradedHash });
       }
@@ -92,9 +93,9 @@ router.post('/login', (req: Request, res: Response) => {
   });
 });
 
-// Reset password for registered account
+// Reset password for registered account (requires registered phone verification)
 router.post('/reset-password', (req: Request, res: Response) => {
-  const { email, newPassword } = req.body;
+  const { email, phone, newPassword } = req.body;
   if (!email || !email.trim()) {
     return res.status(400).json({ success: false, message: 'Email address is required.' });
   }
@@ -104,6 +105,18 @@ router.post('/reset-password', (req: Request, res: Response) => {
   const user = db.getUserByEmail(email.trim().toLowerCase());
   if (!user) {
     return res.status(404).json({ success: false, message: 'No registered user found with this email.' });
+  }
+
+  // Require matching phone digits to prevent unauthenticated account takeover by email alone
+  const normalizeDigits = (s: string) => s.replace(/\D/g, '');
+  const expectedDigits = normalizeDigits(user.phone || '');
+  const providedDigits = normalizeDigits(phone || '');
+
+  if (!providedDigits || providedDigits.length < 4 || !expectedDigits.endsWith(providedDigits.slice(-4))) {
+    return res.status(403).json({
+      success: false,
+      message: 'Registered phone number verification is required to reset password.'
+    });
   }
 
   const hashedPassword = bcrypt.hashSync(newPassword.trim(), 10);
@@ -121,6 +134,8 @@ router.post('/register', (req: Request, res: Response) => {
     role,
     password,
     address,
+    lat,
+    lng,
     vehicleType,
     vehicleMake,
     vehicleModel,
@@ -150,54 +165,18 @@ router.post('/register', (req: Request, res: Response) => {
 
   const normalizedEmail = email.trim().toLowerCase();
   const existing = db.getUserByEmail(normalizedEmail);
-  const hashedPassword = bcrypt.hashSync(password.trim(), 10);
-
-  // If user already exists, update their password and profile so they can seamlessly log in
   if (existing) {
-    const updatedUser = db.updateUser(existing.id, {
-      name: name.trim(),
-      phone: phone.trim(),
-      password: hashedPassword,
-      address: address?.trim() || existing.address
-    }) || existing;
-
-    // Check or add vehicle only if actually provided
-    if (role !== 'mechanic' && vehicleMake && vehicleModel && vehicleRegNo) {
-      const custVehicles = db.getVehiclesByCustomer(existing.id);
-      const alreadyHasVehicle = custVehicles.some(v => v.regNo.toLowerCase() === vehicleRegNo.trim().toLowerCase());
-      if (!alreadyHasVehicle) {
-        db.addVehicle({
-          id: `veh-${Date.now()}`,
-          customerId: existing.id,
-          type: vehicleType || 'car',
-          make: vehicleMake.trim(),
-          model: vehicleModel.trim(),
-          year: Number(vehicleYear) || new Date().getFullYear(),
-          regNo: vehicleRegNo.trim().toUpperCase(),
-          fuelType: vehicleFuelType || 'petrol',
-          color: color || 'White'
-        });
-      }
-    }
-
-    const profile = updatedUser.role === 'mechanic' ? db.getMechanicProfile(updatedUser.id) : undefined;
-    const token = generateToken({
-      id: updatedUser.id,
-      email: updatedUser.email,
-      role: updatedUser.role
-    });
-
-    return res.json({
-      success: true,
-      message: 'Account updated and signed in successfully!',
-      token,
-      user: {
-        ...sanitizeUser(updatedUser),
-        profile
-      }
+    return res.status(409).json({
+      success: false,
+      message: 'An account with this email already exists. Please sign in instead.'
     });
   }
 
+  const coordCheck = lat !== undefined && lng !== undefined ? validateCoordinates(lat, lng) : { valid: false };
+  const resolvedLat = coordCheck.valid ? coordCheck.lat! : 19.0760;
+  const resolvedLng = coordCheck.valid ? coordCheck.lng! : 72.8777;
+
+  const hashedPassword = bcrypt.hashSync(password.trim(), 10);
   const selectedRole = role === 'mechanic' ? 'mechanic' : 'customer';
   const id = `${selectedRole.substring(0, 4)}-${Date.now()}`;
 
@@ -211,16 +190,15 @@ router.post('/register', (req: Request, res: Response) => {
     avatar: selectedRole === 'mechanic'
       ? 'https://images.unsplash.com/photo-1622253692010-333f2da6031d?auto=format&fit=crop&w=200&q=80'
       : 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?auto=format&fit=crop&w=200&q=80',
-    address: address?.trim() || 'Mumbai Metro Area',
-    lat: 19.0760,
-    lng: 72.8777,
+    address: address?.trim() || 'Location pending GPS verification',
+    lat: resolvedLat,
+    lng: resolvedLng,
     createdAt: new Date().toISOString(),
     isBlocked: false
   };
 
   db.createUser(newUser);
 
-  // If customer registered and provided their own vehicle details, save it to their account
   if (selectedRole === 'customer' && vehicleMake && vehicleModel && vehicleRegNo) {
     db.addVehicle({
       id: `veh-${Date.now()}`,
@@ -235,7 +213,6 @@ router.post('/register', (req: Request, res: Response) => {
     });
   }
 
-  // If mechanic registered, persist mechanic profile in database
   if (selectedRole === 'mechanic') {
     db.updateMechanicProfile(id, {
       userId: id,
@@ -243,11 +220,11 @@ router.post('/register', (req: Request, res: Response) => {
       experienceYears: 4,
       rating: 5.0,
       reviewCount: 0,
-      isVerified: true,
+      isVerified: false,
       verificationDocs: {
-        idProof: 'Aadhaar-Verified.pdf',
-        drivingLicense: 'DL-Commercial-Verified.pdf',
-        status: 'verified'
+        idProof: 'Pending-Upload',
+        drivingLicense: 'Pending-Upload',
+        status: 'pending'
       },
       skills: Array.isArray(skills) && skills.length > 0
         ? skills
@@ -258,12 +235,14 @@ router.post('/register', (req: Request, res: Response) => {
       serviceRadiusKm: 15,
       hourlyRate: 350,
       baseServiceFee: 150,
-      currentLat: newUser.lat,
-      currentLng: newUser.lng,
+      currentLat: resolvedLat,
+      currentLng: resolvedLng,
+      lastLocationUpdatedAt: coordCheck.valid ? new Date().toISOString() : undefined,
+      gpsStatus: coordCheck.valid ? 'live' : 'disconnected',
       totalRepairs: 0,
       todayEarnings: 0,
       totalEarnings: 0,
-      address: newUser.address || 'Mumbai'
+      address: newUser.address || 'Location pending verification'
     });
   }
 
@@ -274,9 +253,14 @@ router.post('/register', (req: Request, res: Response) => {
     role: newUser.role
   });
 
+  const dbStatus = getDatabaseStatus();
+
   res.status(201).json({
     success: true,
-    message: 'Registered successfully in Roadfix database!',
+    message: dbStatus.mongoConnected
+      ? 'Registered successfully in MongoDB!'
+      : 'Registered in temporary local storage (MongoDB disconnected).',
+    persistenceMode: dbStatus.persistenceMode,
     token,
     user: {
       ...sanitizeUser(newUser),
@@ -285,22 +269,22 @@ router.post('/register', (req: Request, res: Response) => {
   });
 });
 
-// Full list of all registered users in database
-router.get('/registered-users', (_req: Request, res: Response) => {
-  const registrations = db.getRegisteredUsersDetails();
-  // Sanitize passwords from registration list
-  const sanitized = registrations.map(r => sanitizeUser(r));
+// Full list of all registered users in database (Admin only)
+router.get('/registered-users', authenticateToken, requireRole(['admin']), (_req: Request, res: Response) => {
+  const registrations = db.getRegisteredUsersDetails().map(r => sanitizeUser(r));
+  const dbStatus = getDatabaseStatus();
   res.json({
     success: true,
-    totalRegistered: sanitized.length,
-    serverEngine: 'Node.js Express + MongoDB Atlas Layer',
-    registrations: sanitized
+    totalRegistered: registrations.length,
+    serverEngine: dbStatus.mongoConnected ? 'Node.js Express + MongoDB' : 'Node.js Express (Temporary Local Fallback)',
+    persistenceMode: dbStatus.persistenceMode,
+    registrations
   });
 });
 
 // Current user profile
-router.get('/me', optionalAuth, (req: Request, res: Response) => {
-  const userId = (req as AuthenticatedRequest).user?.id || (req.headers['x-user-id'] as string);
+router.get('/me', authenticateToken, (req: AuthenticatedRequest, res: Response) => {
+  const userId = req.user?.id;
   if (!userId) {
     return res.status(401).json({ success: false, message: 'Unauthenticated' });
   }
@@ -320,11 +304,14 @@ router.get('/me', optionalAuth, (req: Request, res: Response) => {
   });
 });
 
-// Update profile
-router.put('/profile', optionalAuth, (req: Request, res: Response) => {
-  const userId = (req.body.id as string) || (req as AuthenticatedRequest).user?.id || (req.headers['x-user-id'] as string);
-  if (!userId) {
-    return res.status(401).json({ success: false, message: 'User ID is required' });
+// Update profile (strictly self or admin)
+router.put('/profile', authenticateToken, (req: AuthenticatedRequest, res: Response) => {
+  const caller = req.user!;
+  const requestedId = req.body.id as string | undefined;
+  const targetId = requestedId && caller.role === 'admin' ? requestedId : caller.id;
+
+  if (requestedId && requestedId !== caller.id && caller.role !== 'admin') {
+    return res.status(403).json({ success: false, message: 'Forbidden: Cannot update another user profile.' });
   }
 
   const { name, phone, address, avatar, workshopName, hourlyRate, baseServiceFee } = req.body;
@@ -334,7 +321,7 @@ router.put('/profile', optionalAuth, (req: Request, res: Response) => {
   if (address) updates.address = address;
   if (avatar) updates.avatar = avatar;
 
-  const updatedUser = db.updateUser(userId, updates);
+  const updatedUser = db.updateUser(targetId, updates);
   if (!updatedUser) {
     return res.status(404).json({ success: false, message: 'User not found' });
   }
@@ -345,7 +332,7 @@ router.put('/profile', optionalAuth, (req: Request, res: Response) => {
     if (workshopName) profileUpdates.workshopName = workshopName;
     if (hourlyRate) profileUpdates.hourlyRate = Number(hourlyRate);
     if (baseServiceFee) profileUpdates.baseServiceFee = Number(baseServiceFee);
-    profile = db.updateMechanicProfile(userId, profileUpdates);
+    profile = db.updateMechanicProfile(targetId, profileUpdates);
   }
 
   res.json({

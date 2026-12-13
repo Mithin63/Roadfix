@@ -1,6 +1,7 @@
 import React, { createContext, useContext, useState, useEffect } from 'react';
 import { User, UserRole, Notification } from '../types';
 import { api } from '../services/api';
+import { reverseGeocodeCoords, isValidClientCoordinates } from '../utils/geo';
 
 export type LocationPermissionStatus = 'idle' | 'detecting' | 'success' | 'denied' | 'unavailable';
 
@@ -13,6 +14,7 @@ export interface ActiveLocation {
   status: LocationPermissionStatus;
   errorMsg: string | null;
   isRealGps: boolean;
+  locationSource: 'gps' | 'manual_pin' | 'geocoded_address' | 'unverified';
 }
 
 interface AuthContextType {
@@ -45,22 +47,26 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [notifications, setNotifications] = useState<Notification[]>([]);
   const [unreadNotifCount, setUnreadNotifCount] = useState(0);
 
-  // Single Source of Truth for Location State
+  // Single Source of Truth for Location State (defaults to Mumbai map center until real GPS or manual pin)
   const [activeLocation, setActiveLocationState] = useState<ActiveLocation>({
-    lat: 16.5062,
-    lng: 80.6480,
+    lat: 19.0760,
+    lng: 72.8777,
     address: 'Detecting live GPS location...',
     status: 'idle',
     errorMsg: null,
-    isRealGps: false
+    isRealGps: false,
+    locationSource: 'unverified'
   });
 
   const setActiveLocation = (loc: Partial<ActiveLocation> & { lat: number; lng: number; address: string }) => {
+    const valid = isValidClientCoordinates(loc.lat, loc.lng);
     setActiveLocationState(prev => ({
       ...prev,
       ...loc,
-      status: loc.status || 'success',
-      errorMsg: loc.errorMsg !== undefined ? loc.errorMsg : null
+      timestamp: loc.timestamp ?? Date.now(),
+      status: valid ? (loc.status || 'success') : 'unavailable',
+      errorMsg: valid ? (loc.errorMsg !== undefined ? loc.errorMsg : null) : 'Invalid coordinates selected.',
+      locationSource: loc.locationSource || (loc.isRealGps ? 'gps' : 'manual_pin')
     }));
   };
 
@@ -69,7 +75,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setActiveLocationState(prev => ({
         ...prev,
         status: 'unavailable',
-        errorMsg: 'Geolocation is not supported by your browser.',
+        errorMsg: 'Geolocation is not supported by your browser. Please select your location manually on the map.',
         isRealGps: false
       }));
       return;
@@ -87,24 +93,20 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           const lat = pos.coords.latitude;
           const lng = pos.coords.longitude;
           const accuracy = pos.coords.accuracy;
-          const timestamp = pos.timestamp;
-          let addressName = `GPS Location (${lat.toFixed(4)}, ${lng.toFixed(4)})`;
+          const timestamp = pos.timestamp || Date.now();
 
-          try {
-            // Free OpenStreetMap reverse geocoding for exact street & locality
-            const geoRes = await fetch(
-              `https://nominatim.openstreetmap.org/reverse?format=json&lat=${lat}&lon=${lng}&zoom=16&addressdetails=1`
-            );
-            if (geoRes.ok) {
-              const data = await geoRes.json();
-              if (data && data.display_name) {
-                const parts = data.display_name.split(',');
-                addressName = parts.slice(0, 3).join(',').trim() || data.display_name;
-              }
-            }
-          } catch (e) {
-            console.warn('Reverse geocoding error:', e);
+          if (!isValidClientCoordinates(lat, lng)) {
+            setActiveLocationState(prev => ({
+              ...prev,
+              status: 'unavailable',
+              errorMsg: 'GPS returned invalid coordinates. Please select your location manually on the map.',
+              isRealGps: false
+            }));
+            resolve();
+            return;
           }
+
+          const addressName = await reverseGeocodeCoords(lat, lng);
 
           setActiveLocationState({
             lat,
@@ -114,23 +116,24 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             timestamp,
             status: 'success',
             errorMsg: null,
-            isRealGps: true
+            isRealGps: true,
+            locationSource: 'gps'
           });
           resolve();
         },
         (err) => {
           console.warn('Geolocation detection error:', err);
-          let message = 'Unable to detect your current location. Please enable GPS and try again.';
+          let message = 'Unable to detect your current location. Please enable GPS or pin your location on the map.';
           let status: LocationPermissionStatus = 'unavailable';
 
           if (err.code === err.PERMISSION_DENIED) {
-            message = 'Location permission is required to find nearby mechanics. Please allow location access in your browser settings.';
+            message = 'Location permission is required for automatic GPS. Allow permission or select your location manually on the map.';
             status = 'denied';
           } else if (err.code === err.POSITION_UNAVAILABLE) {
-            message = 'GPS signal is currently unavailable. Please check your device location services.';
+            message = 'GPS signal is unavailable. Please select your location manually on the map.';
             status = 'unavailable';
           } else if (err.code === err.TIMEOUT) {
-            message = 'Location request timed out. Please click Retry GPS to search again.';
+            message = 'Location request timed out. Retry GPS or select your location manually on the map.';
             status = 'unavailable';
           }
 
@@ -147,23 +150,23 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     });
   };
 
-  // Auto-detect GPS location on startup
-  useEffect(() => {
-    detectLocation();
-  }, []);
-
   const fetchNotifications = async () => {
     try {
       if (!user) return;
-      // Maintain active notifications
-    } catch (err) {
-      console.error('Fetch notifications error:', err);
+      const res = await api.getNotifications(user.id);
+      if (Array.isArray(res.notifications)) {
+        setNotifications(res.notifications);
+        setUnreadNotifCount(res.unreadCount || 0);
+      }
+    } catch {
+      // Ignore transient polling failures
     }
   };
 
   const markNotificationRead = async (id: string) => {
     setNotifications(prev => prev.map(n => n.id === id ? { ...n, read: true } : n));
     setUnreadNotifCount(prev => Math.max(0, prev - 1));
+    api.markNotificationRead(id).catch(() => {});
   };
 
   // Switch user (helper for profile updates)
@@ -192,13 +195,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     setUser(res.user);
     setToken(res.token);
-    if (res.user.lat && res.user.lng) {
-      setActiveLocation({
-        lat: res.user.lat,
-        lng: res.user.lng,
-        address: res.user.address || 'Registered Location'
-      });
-    }
   };
 
   const register = async (payload: any) => {
@@ -215,13 +211,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     setUser(res.user);
     setToken(res.token);
-    if (res.user.lat && res.user.lng) {
-      setActiveLocation({
-        lat: res.user.lat,
-        lng: res.user.lng,
-        address: res.user.address || 'Registered Location'
-      });
-    }
   };
 
   const logout = () => {
@@ -265,35 +254,21 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         localStorage.getItem('roadfix_user_email') ||
         localStorage.getItem('roadrescue_user_email');
 
-      if (isLoggedIn && storedEmail) {
+      const storedToken =
+        localStorage.getItem('roadfix_token') ||
+        localStorage.getItem('roadrescue_token');
+
+      if (isLoggedIn && storedEmail && storedToken) {
+        setToken(storedToken);
         try {
           const res = await api.getMe();
           if (res.user) {
             setUser(res.user);
-            if (res.user.lat && res.user.lng) {
-              setActiveLocation({
-                lat: res.user.lat,
-                lng: res.user.lng,
-                address: res.user.address || 'Registered Location'
-              });
-            }
           }
         } catch (e: any) {
           console.warn('Session restore check warning:', e);
           if (e?.status === 401 || e?.status === 403 || e?.status === 404) {
             logout();
-          } else {
-            // Backend might be warming up or temporarily unreachable; keep saved session
-            const storedRole = (localStorage.getItem('roadfix_user_role') || 'customer') as any;
-            const storedName = localStorage.getItem('roadfix_user_name') || storedEmail.split('@')[0];
-            const storedId = localStorage.getItem('roadfix_user_id') || 'temp-id';
-            setUser({
-              id: storedId,
-              email: storedEmail,
-              name: storedName,
-              role: storedRole,
-              phone: ''
-            } as any);
           }
         }
       } else {

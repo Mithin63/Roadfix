@@ -1,26 +1,37 @@
-import { Router, Request, Response } from 'express';
+import { Router, Response } from 'express';
 import { db } from '../services/db';
 import { EmergencyContact } from '../types';
+import { authenticateToken, AuthenticatedRequest } from '../middleware/auth';
+import { validateCoordinates } from '../services/routingService';
 
 const router = Router();
 
-// Get emergency contacts for customer
-router.get('/contacts', (req: Request, res: Response) => {
-  const customerId = (req.query.customerId as string) || (req.headers['x-user-id'] as string);
-  if (!customerId) {
-    return res.status(400).json({ success: false, message: 'customerId is required' });
+// Get emergency contacts for authenticated customer
+router.get('/contacts', authenticateToken, (req: AuthenticatedRequest, res: Response) => {
+  const caller = req.user!;
+  const requestedCustomerId = req.query.customerId as string | undefined;
+
+  if (requestedCustomerId && requestedCustomerId !== caller.id && caller.role !== 'admin') {
+    return res.status(403).json({ success: false, message: 'Forbidden: Cannot access another user\'s emergency contacts.' });
   }
 
+  const customerId = caller.role === 'admin' && requestedCustomerId ? requestedCustomerId : caller.id;
   const contacts = db.getEmergencyContacts(customerId);
   res.json({ success: true, contacts });
 });
 
 // Add emergency contact
-router.post('/contacts', (req: Request, res: Response) => {
-  const { customerId, name, phone, relationship } = req.body;
+router.post('/contacts', authenticateToken, (req: AuthenticatedRequest, res: Response) => {
+  const caller = req.user!;
+  const { customerId: bodyCustomerId, name, phone, relationship } = req.body;
 
-  if (!customerId || !name || !phone) {
-    return res.status(400).json({ success: false, message: 'customerId, name, and phone are required' });
+  if (bodyCustomerId && bodyCustomerId !== caller.id && caller.role !== 'admin') {
+    return res.status(403).json({ success: false, message: 'Forbidden: Cannot add emergency contact to another account.' });
+  }
+
+  const customerId = caller.role === 'admin' && bodyCustomerId ? bodyCustomerId : caller.id;
+  if (!name || !phone) {
+    return res.status(400).json({ success: false, message: 'name and phone are required' });
   }
 
   const newContact: EmergencyContact = {
@@ -35,36 +46,52 @@ router.post('/contacts', (req: Request, res: Response) => {
   res.status(201).json({ success: true, contact: newContact });
 });
 
-// Delete emergency contact
-router.delete('/contacts/:id', (req: Request, res: Response) => {
+// Delete emergency contact (owner or admin)
+router.delete('/contacts/:id', authenticateToken, (req: AuthenticatedRequest, res: Response) => {
   const { id } = req.params;
-  const deleted = db.deleteEmergencyContact(id);
-  if (!deleted) {
+  const caller = req.user!;
+  const contact = db.emergencyContacts.get(id);
+  if (!contact) {
     return res.status(404).json({ success: false, message: 'Contact not found' });
   }
+  if (contact.customerId !== caller.id && caller.role !== 'admin') {
+    return res.status(403).json({ success: false, message: 'Forbidden: Cannot delete another user\'s emergency contact.' });
+  }
+
+  db.deleteEmergencyContact(id);
   res.json({ success: true, message: 'Emergency contact removed' });
 });
 
-// Trigger SOS Alert
-router.post('/trigger', (req: Request, res: Response) => {
-  const { customerId, lat, lng, address } = req.body;
+// Trigger SOS Alert (authenticated, requires valid coordinates)
+router.post('/trigger', authenticateToken, (req: AuthenticatedRequest, res: Response) => {
+  const caller = req.user!;
+  const { customerId: bodyCustomerId, lat, lng, address } = req.body;
 
-  if (!customerId) {
-    return res.status(400).json({ success: false, message: 'customerId is required' });
+  if (bodyCustomerId && bodyCustomerId !== caller.id && caller.role !== 'admin') {
+    return res.status(403).json({ success: false, message: 'Forbidden: Cannot trigger SOS for another user.' });
+  }
+
+  const customerId = caller.role === 'admin' && bodyCustomerId ? bodyCustomerId : caller.id;
+  const coordCheck = validateCoordinates(lat, lng);
+  if (!coordCheck.valid) {
+    return res.status(400).json({
+      success: false,
+      message: coordCheck.error || 'Valid GPS or pinned coordinates are required to broadcast SOS location.'
+    });
   }
 
   const customer = db.getUser(customerId);
   const contacts = db.getEmergencyContacts(customerId);
 
-  const googleMapsUrl = `https://www.google.com/maps?q=${lat || 19.0760},${lng || 72.8777}`;
+  const googleMapsUrl = `https://www.google.com/maps?q=${coordCheck.lat!},${coordCheck.lng!}`;
   const alertPayload = {
     timestamp: new Date().toISOString(),
     customerName: customer?.name || 'Customer',
     phone: customer?.phone || 'Not specified',
     location: {
-      lat: lat || 19.0760,
-      lng: lng || 72.8777,
-      address: address || 'Current GPS coordinates',
+      lat: coordCheck.lat!,
+      lng: coordCheck.lng!,
+      address: address || 'Pinned GPS coordinates',
       mapsLink: googleMapsUrl
     },
     notifiedContactsCount: contacts.length,
@@ -83,7 +110,6 @@ router.post('/trigger', (req: Request, res: Response) => {
     disclaimer: 'Simulated SOS dispatch. For life-threatening emergencies, directly dial 112 or 108.'
   };
 
-  // Add system notification for customer
   db.addNotification({
     id: `notif-${Date.now()}-sos`,
     userId: customerId,

@@ -3,6 +3,7 @@ import { useAuth } from '../../context/AuthContext';
 import { useTheme } from '../../context/ThemeContext';
 import { api } from '../../services/api';
 import { Booking, BreakdownProblem } from '../../types';
+import { formatRelativeTime, isValidClientCoordinates } from '../../utils/geo';
 import {
   AlertTriangle,
   BatteryCharging,
@@ -69,12 +70,18 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
       setLoading(true);
       const bookingsRes = await api.getBookings({ customerId: user.id });
       const current = Array.isArray(bookingsRes?.bookings)
-        ? bookingsRes.bookings.find(b => !['payment_completed', 'cancelled'].includes(b.status))
+        ? bookingsRes.bookings.find(b => !['completed', 'repair_completed', 'payment_completed', 'cancelled'].includes(b.status))
         : null;
       setActiveBooking(current || null);
 
-      // Fetch nearby mechanics
-      const mechRes = await api.getMechanics({ isOnline: true });
+      // Fetch nearby mechanics with real customer coordinates when available
+      const hasValidLoc = activeLocation?.isRealGps || activeLocation?.locationSource === 'manual_pin' || activeLocation?.locationSource === 'geocoded_address';
+      const mechRes = await api.getMechanics({
+        isOnline: true,
+        ...(hasValidLoc && isValidClientCoordinates(activeLocation.lat, activeLocation.lng)
+          ? { customerLat: activeLocation.lat, customerLng: activeLocation.lng }
+          : {})
+      });
       setNearbyMechanics(Array.isArray(mechRes?.mechanics) ? mechRes.mechanics : []);
 
       // Fetch maintenance
@@ -94,7 +101,7 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
     loadData();
     const interval = setInterval(loadData, 10000);
     return () => clearInterval(interval);
-  }, [user]);
+  }, [user, activeLocation?.lat, activeLocation?.lng]);
 
 
 
@@ -166,6 +173,20 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                 ? '📍 Detecting your location...'
                 : `📍 ${safeLocation.address || 'GPS Telematics Connected'}`}
             </span>
+            {safeLocation.accuracy !== undefined && safeLocation.status === 'success' && (
+              <span className={`text-[10px] font-mono px-1.5 py-0.5 rounded border ${
+                safeLocation.accuracy > 150
+                  ? 'bg-amber-500/20 border-amber-500/40 text-amber-300'
+                  : 'bg-emerald-500/15 border-emerald-500/30 text-emerald-300'
+              }`}>
+                ±{Math.round(safeLocation.accuracy)}m
+              </span>
+            )}
+            {safeLocation.timestamp && (
+              <span className="text-[10px] text-slate-400 font-mono hidden sm:inline">
+                • {formatRelativeTime(safeLocation.timestamp)}
+              </span>
+            )}
             <span className="text-[10px] text-amber-400 font-bold bg-amber-500/15 px-2 py-0.5 rounded-md border border-amber-500/30 ml-1">
               {safeLocation.status === 'denied' || safeLocation.status === 'unavailable' ? 'Retry GPS' : 'Live GPS'}
             </span>
@@ -228,7 +249,7 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                   </span>
                 </div>
                 <h3 className="text-base font-bold text-white mt-1">
-                  Mechanic {activeBooking.mechanicName || 'Assigned'} is {activeBooking.status === 'travelling' ? 'en route to your vehicle' : 'handling your breakdown'}
+                  Mechanic {activeBooking.mechanicName || 'Assigned'} is {(activeBooking.status === 'travelling' || activeBooking.status === 'en_route') ? 'en route to your vehicle' : 'handling your breakdown'}
                 </h3>
                 <p className="text-xs text-slate-400 mt-0.5">
                   {activeBooking.vehicleInfo?.make || 'Vehicle'} {activeBooking.vehicleInfo?.model || ''} {activeBooking.vehicleInfo?.regNo ? `(${activeBooking.vehicleInfo.regNo})` : ''} • ETA ~{activeBooking.etaMinutes || 15} mins
@@ -240,7 +261,7 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
               <a
                 href={activeBooking.mechanicLat && activeBooking.mechanicLng && activeBooking.customerLat && activeBooking.customerLng
                   ? `https://www.google.com/maps/dir/?api=1&origin=${activeBooking.mechanicLat},${activeBooking.mechanicLng}&destination=${activeBooking.customerLat},${activeBooking.customerLng}`
-                  : `https://www.google.com/maps?q=${activeBooking.customerLat || 19.0760},${activeBooking.customerLng || 72.8777}`}
+                  : `https://www.google.com/maps?q=${activeBooking.customerLat},${activeBooking.customerLng}`}
                 target="_blank"
                 rel="noreferrer"
                 className="btn-auto px-3.5 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-amber-300 border border-amber-500/30 font-bold text-xs flex items-center justify-center gap-1.5 transition-colors"
@@ -398,9 +419,9 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-            {nearbyMechanics.slice(0, 4).map((mech, idx) => {
-              const distanceKm = (1.2 + (idx % 4) * 0.8).toFixed(1);
-              const etaMins = 8 + (idx % 4) * 4;
+            {nearbyMechanics.slice(0, 4).map((mech) => {
+              const distanceKm = mech.distanceKm !== undefined ? Number(mech.distanceKm).toFixed(1) : null;
+              const etaMins = mech.etaMinutes !== undefined ? mech.etaMinutes : null;
               return (
                 <div
                   key={mech.id}
@@ -435,10 +456,12 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
                     <div className="flex items-center gap-2.5 text-slate-400 dark:text-slate-400 light:text-[#374151]">
                       <span className="flex items-center gap-1 text-cyan-300 dark:text-cyan-300 light:text-[#0369A1] font-bold">
                         <MapPin className="w-3 h-3" />
-                        {distanceKm} km
+                        {distanceKm !== null ? `${distanceKm} km` : (mech.profile?.address?.split(',')[0] || 'Nearby')}
                       </span>
                       <span>•</span>
-                      <span className="text-emerald-400 dark:text-emerald-400 light:text-[#047857] font-bold">~{etaMins} mins ETA</span>
+                      <span className="text-emerald-400 dark:text-emerald-400 light:text-[#047857] font-bold">
+                        {etaMins !== null ? `~${etaMins} mins ETA` : (mech.isBusy ? 'On Active Job' : 'Available')}
+                      </span>
                     </div>
 
                     <button

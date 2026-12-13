@@ -19,20 +19,43 @@ export interface IBooking {
     fuelType: string;
   };
   problemType: BreakdownProblem;
+  problemTypes?: BreakdownProblem[];
   problemDescription: string;
+  voiceNoteUrl?: string;
   customerLat: number;
   customerLng: number;
   customerAddress: string;
+  locationAccuracyMeters?: number;
+  locationSource?: 'gps' | 'manual_pin' | 'geocoded_address';
+  locationUpdatedAt?: string;
   mechanicLat?: number;
   mechanicLng?: number;
+  mechanicLocationUpdatedAt?: string;
+  mechanicGpsStatus?: 'live' | 'stale' | 'disconnected';
   status: BookingStatus;
   timeline: Array<{
     status: BookingStatus;
     timestamp: string;
     note?: string;
+    updatedBy?: string;
+    actorRole?: string;
   }>;
   etaMinutes: number;
   distanceKm: number;
+  straightLineDistanceKm?: number;
+  roadDistanceKm?: number;
+  distanceSource?: 'routing_service' | 'haversine_estimate';
+  etaSource?: 'routing_service' | 'haversine_estimate';
+  routeGeometry?: Array<[number, number]>;
+  equipmentChecklist?: Array<{
+    name: string;
+    confirmed: boolean;
+    availableInInventory: boolean;
+    confirmedAt?: string;
+  }>;
+  equipmentConfirmed?: boolean;
+  equipmentConfirmedAt?: string;
+  missingEquipment?: string[];
   pricing: {
     baseService: number;
     travelCharge: number;
@@ -81,22 +104,32 @@ const BookingSchema = new Schema<IBooking>(
       fuelType: { type: String, default: 'petrol' }
     },
     problemType: { type: String, required: true },
+    problemTypes: [{ type: String }],
     problemDescription: { type: String, required: true },
+    voiceNoteUrl: { type: String },
     customerLat: { type: Number, required: true },
     customerLng: { type: Number, required: true },
     customerAddress: { type: String, required: true },
+    locationAccuracyMeters: { type: Number },
+    locationSource: { type: String, enum: ['gps', 'manual_pin', 'geocoded_address'] },
+    locationUpdatedAt: { type: String },
     mechanicLat: { type: Number },
     mechanicLng: { type: Number },
+    mechanicLocationUpdatedAt: { type: String },
+    mechanicGpsStatus: { type: String, enum: ['live', 'stale', 'disconnected'] },
     status: {
       type: String,
       enum: [
         'requested',
         'accepted',
+        'en_route',
         'preparing_equipment',
         'travelling',
         'arrived',
         'diagnosis_started',
+        'in_progress',
         'repair_in_progress',
+        'completed',
         'repair_completed',
         'payment_completed',
         'cancelled'
@@ -107,11 +140,29 @@ const BookingSchema = new Schema<IBooking>(
       {
         status: { type: String },
         timestamp: { type: String },
-        note: { type: String }
+        note: { type: String },
+        updatedBy: { type: String },
+        actorRole: { type: String }
       }
     ],
     etaMinutes: { type: Number, default: 15 },
     distanceKm: { type: Number, default: 3.5 },
+    straightLineDistanceKm: { type: Number },
+    roadDistanceKm: { type: Number },
+    distanceSource: { type: String, enum: ['routing_service', 'haversine_estimate'] },
+    etaSource: { type: String, enum: ['routing_service', 'haversine_estimate'] },
+    routeGeometry: [[{ type: Number }]],
+    equipmentChecklist: [
+      {
+        name: { type: String },
+        confirmed: { type: Boolean, default: false },
+        availableInInventory: { type: Boolean, default: false },
+        confirmedAt: { type: String }
+      }
+    ],
+    equipmentConfirmed: { type: Boolean, default: false },
+    equipmentConfirmedAt: { type: String },
+    missingEquipment: [{ type: String }],
     pricing: {
       baseService: { type: Number, default: 299 },
       travelCharge: { type: Number, default: 150 },

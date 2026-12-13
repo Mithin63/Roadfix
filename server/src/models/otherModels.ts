@@ -9,9 +9,12 @@ export interface IReviewDocument extends Document {
   customerAvatar?: string;
   mechanicId: string;
   overallRating: number;
-  speedRating: number;
+  responseTimeRating?: number;
+  repairQualityRating?: number;
+  pricingTransparencyRating?: number;
+  speedRating?: number;
   professionalismRating: number;
-  fairPriceRating: number;
+  fairPriceRating?: number;
   comment: string;
   createdAt: string;
 }
@@ -24,6 +27,9 @@ const ReviewSchema = new Schema<IReviewDocument>({
   customerAvatar: { type: String },
   mechanicId: { type: String, required: true, index: true },
   overallRating: { type: Number, required: true },
+  responseTimeRating: { type: Number, default: 5 },
+  repairQualityRating: { type: Number, default: 5 },
+  pricingTransparencyRating: { type: Number, default: 5 },
   speedRating: { type: Number, default: 5 },
   professionalismRating: { type: Number, default: 5 },
   fairPriceRating: { type: Number, default: 5 },
@@ -39,7 +45,7 @@ export interface INotificationDocument extends Document {
   userId: string;
   title: string;
   message: string;
-  type: 'info' | 'warning' | 'success' | 'danger';
+  type: 'info' | 'warning' | 'success' | 'danger' | 'emergency';
   bookingId?: string;
   read: boolean;
   createdAt: string;
@@ -50,7 +56,7 @@ const NotificationSchema = new Schema<INotificationDocument>({
   userId: { type: String, required: true, index: true },
   title: { type: String, required: true },
   message: { type: String, required: true },
-  type: { type: String, enum: ['info', 'warning', 'success', 'danger'], default: 'info' },
+  type: { type: String, enum: ['info', 'warning', 'success', 'danger', 'emergency'], default: 'info' },
   bookingId: { type: String },
   read: { type: Boolean, default: false },
   createdAt: { type: String, default: () => new Date().toISOString() }
@@ -65,6 +71,7 @@ export interface IChatMessageDocument extends Document {
   senderId: string;
   senderRole: 'customer' | 'mechanic' | 'system';
   text: string;
+  imageUrl?: string;
   timestamp: string;
 }
 
@@ -74,6 +81,7 @@ const ChatMessageSchema = new Schema<IChatMessageDocument>({
   senderId: { type: String, required: true },
   senderRole: { type: String, enum: ['customer', 'mechanic', 'system'], required: true },
   text: { type: String, required: true },
+  imageUrl: { type: String },
   timestamp: { type: String, default: () => new Date().toISOString() }
 }, { timestamps: true });
 
@@ -87,9 +95,10 @@ export interface IComplaintDocument extends Document {
   mechanicId: string;
   mechanicName: string;
   bookingId: string;
-  issueType: 'overcharging' | 'delay' | 'bad_behaviour' | 'poor_repair' | 'other';
+  reason?: string;
+  issueType?: 'overcharging' | 'delay' | 'bad_behaviour' | 'poor_repair' | 'other';
   description: string;
-  status: 'pending' | 'under_investigation' | 'resolved' | 'refunded' | 'rejected';
+  status: 'open' | 'investigating' | 'resolved' | 'dismissed' | 'pending' | 'under_investigation' | 'refunded' | 'rejected';
   resolutionNote?: string;
   createdAt: string;
 }
@@ -101,9 +110,14 @@ const ComplaintSchema = new Schema<IComplaintDocument>({
   mechanicId: { type: String, required: true },
   mechanicName: { type: String, required: true },
   bookingId: { type: String, required: true },
-  issueType: { type: String, enum: ['overcharging', 'delay', 'bad_behaviour', 'poor_repair', 'other'], required: true },
+  reason: { type: String },
+  issueType: { type: String, enum: ['overcharging', 'delay', 'bad_behaviour', 'poor_repair', 'other'], default: 'other' },
   description: { type: String, required: true },
-  status: { type: String, enum: ['pending', 'under_investigation', 'resolved', 'refunded', 'rejected'], default: 'pending' },
+  status: {
+    type: String,
+    enum: ['open', 'investigating', 'resolved', 'dismissed', 'pending', 'under_investigation', 'refunded', 'rejected'],
+    default: 'open'
+  },
   resolutionNote: { type: String },
   createdAt: { type: String, default: () => new Date().toISOString() }
 }, { timestamps: true });

@@ -1,22 +1,27 @@
 import { Router, Request, Response } from 'express';
 import { db } from '../services/db';
+import { getDatabaseStatus } from '../config/database';
 import { PROBLEM_CATALOG } from '../data/seeds';
+import { authenticateToken, requireRole, sanitizeUser } from '../middleware/auth';
 
 const router = Router();
 
+// All admin routes require authenticated admin role
+router.use(authenticateToken, requireRole(['admin']));
+
 // Platform analytics and overview stats
-router.get('/stats', (req: Request, res: Response) => {
+router.get('/stats', (_req: Request, res: Response) => {
   const allUsers = db.getAllUsers();
   const customers = allUsers.filter(u => u.role === 'customer');
   const mechanics = db.getAllMechanics();
   const bookings = db.getAllBookings();
 
   const activeRequests = bookings.filter(b =>
-    !['repair_completed', 'payment_completed', 'cancelled'].includes(b.status)
+    !['completed', 'repair_completed', 'payment_completed', 'cancelled'].includes(b.status)
   ).length;
 
   const completedRepairs = bookings.filter(b =>
-    ['repair_completed', 'payment_completed'].includes(b.status)
+    ['completed', 'repair_completed', 'payment_completed'].includes(b.status)
   ).length;
 
   const totalRevenue = bookings
@@ -28,7 +33,6 @@ router.get('/stats', (req: Request, res: Response) => {
     ? Math.round((reviews.reduce((sum, r) => sum + r.overallRating, 0) / reviews.length) * 10) / 10
     : 4.8;
 
-  // Problem categories breakdown
   const categoryCounts: Record<string, number> = {};
   bookings.forEach(b => {
     categoryCounts[b.problemType] = (categoryCounts[b.problemType] || 0) + 1;
@@ -40,7 +44,6 @@ router.get('/stats', (req: Request, res: Response) => {
     count
   }));
 
-  // Daily bookings trend calculated dynamically from actual database records
   const now = new Date();
   const dailyBookings: { date: string; count: number; revenue: number }[] = [];
 
@@ -81,19 +84,21 @@ router.get('/stats', (req: Request, res: Response) => {
   });
 });
 
-// Users management
-router.get('/users', (req: Request, res: Response) => {
-  const users = db.getAllUsers();
+// Users management (never expose password hashes)
+router.get('/users', (_req: Request, res: Response) => {
+  const users = db.getAllUsers().map(u => sanitizeUser(u));
   res.json({ success: true, users });
 });
 
 // All registrations with vehicles and mechanic profiles
 router.get('/registrations', (_req: Request, res: Response) => {
-  const registrations = db.getRegisteredUsersDetails();
+  const registrations = db.getRegisteredUsersDetails().map(r => sanitizeUser(r));
+  const dbStatus = getDatabaseStatus();
   res.json({
     success: true,
     totalRegistered: registrations.length,
-    serverEngine: 'Node.js Express + MongoDB/JSON Persistent Store',
+    serverEngine: dbStatus.mongoConnected ? 'Node.js Express + MongoDB' : 'Node.js Express (Temporary Local Fallback)',
+    persistenceMode: dbStatus.persistenceMode,
     registrations
   });
 });
@@ -108,7 +113,7 @@ router.patch('/users/:id/block', (req: Request, res: Response) => {
     return res.status(404).json({ success: false, message: 'User not found' });
   }
 
-  res.json({ success: true, user: updated });
+  res.json({ success: true, user: sanitizeUser(updated) });
 });
 
 // Verify or reject mechanic
@@ -129,7 +134,6 @@ router.patch('/mechanics/:id/verify', (req: Request, res: Response) => {
     }
   });
 
-  // Notify mechanic
   db.addNotification({
     id: `notif-${Date.now()}-verify`,
     userId: id,
@@ -146,7 +150,7 @@ router.patch('/mechanics/:id/verify', (req: Request, res: Response) => {
 });
 
 // Complaints management
-router.get('/complaints', (req: Request, res: Response) => {
+router.get('/complaints', (_req: Request, res: Response) => {
   const complaints = db.getAllComplaints();
   res.json({ success: true, complaints });
 });
@@ -164,9 +168,9 @@ router.patch('/complaints/:id', (req: Request, res: Response) => {
 });
 
 // Problem catalog & pricing
-let currentCatalog = [...PROBLEM_CATALOG];
+const currentCatalog = [...PROBLEM_CATALOG];
 
-router.get('/pricing-catalog', (req: Request, res: Response) => {
+router.get('/pricing-catalog', (_req: Request, res: Response) => {
   res.json({ success: true, catalog: currentCatalog });
 });
 

@@ -16,6 +16,7 @@ interface MapLeafletProps {
   mechanicPoint?: MapPoint;
   nearbyPoints?: MapPoint[];
   showRoute?: boolean;
+  routeGeometry?: Array<[number, number]>;
   isSearching?: boolean;
   onLocationSelect?: (lat: number, lng: number) => void;
   height?: string;
@@ -29,6 +30,7 @@ export const MapLeaflet: React.FC<MapLeafletProps> = ({
   mechanicPoint,
   nearbyPoints = [],
   showRoute = false,
+  routeGeometry,
   isSearching = false,
   onLocationSelect,
   height = '360px',
@@ -38,6 +40,8 @@ export const MapLeaflet: React.FC<MapLeafletProps> = ({
   const mapInstanceRef = useRef<L.Map | null>(null);
   const markersLayerRef = useRef<L.LayerGroup | null>(null);
   const routeLineRef = useRef<L.Polyline | null>(null);
+  const onLocationSelectRef = useRef(onLocationSelect);
+  onLocationSelectRef.current = onLocationSelect;
 
   useEffect(() => {
     if (!mapContainerRef.current) return;
@@ -69,8 +73,8 @@ export const MapLeaflet: React.FC<MapLeafletProps> = ({
 
       // Handle map click for manual location selection
       map.on('click', (e: L.LeafletMouseEvent) => {
-        if (onLocationSelect) {
-          onLocationSelect(e.latlng.lat, e.latlng.lng);
+        if (onLocationSelectRef.current) {
+          onLocationSelectRef.current(e.latlng.lat, e.latlng.lng);
         }
       });
 
@@ -215,24 +219,21 @@ export const MapLeaflet: React.FC<MapLeafletProps> = ({
       }
     });
 
-    // 4. Route Polyline if both customer and mechanic exist
+    // 4. Route Polyline: use actual road geometry when available, else honest straight-line estimate
     if (showRoute && customerPoint && mechanicPoint) {
-      const p1: [number, number] = [mechanicPoint.lat, mechanicPoint.lng];
-      const p2: [number, number] = [
-        (mechanicPoint.lat * 2 + customerPoint.lat) / 3 + 0.002,
-        (mechanicPoint.lng * 2 + customerPoint.lng) / 3 - 0.001
-      ];
-      const p3: [number, number] = [
-        (mechanicPoint.lat + customerPoint.lat * 2) / 3 - 0.001,
-        (mechanicPoint.lng + customerPoint.lng * 2) / 3 + 0.002
-      ];
-      const p4: [number, number] = [customerPoint.lat, customerPoint.lng];
+      const hasRoadGeometry = Array.isArray(routeGeometry) && routeGeometry.length >= 2;
+      const lineCoords: [number, number][] = hasRoadGeometry
+        ? routeGeometry!
+        : [
+            [mechanicPoint.lat, mechanicPoint.lng],
+            [customerPoint.lat, customerPoint.lng]
+          ];
 
-      const routeLine = L.polyline([p1, p2, p3, p4], {
-        color: '#f59e0b',
+      const routeLine = L.polyline(lineCoords, {
+        color: hasRoadGeometry ? '#10b981' : '#f59e0b',
         weight: 4,
         opacity: 0.85,
-        dashArray: '8, 8',
+        dashArray: hasRoadGeometry ? undefined : '8, 8',
         lineCap: 'round',
         lineJoin: 'round'
       }).addTo(map);
@@ -246,7 +247,7 @@ export const MapLeaflet: React.FC<MapLeafletProps> = ({
     } else if (bounds.length === 1 && customerPoint) {
       map.setView([customerPoint.lat, customerPoint.lng], zoom);
     }
-  }, [customerPoint?.lat, customerPoint?.lng, mechanicPoint?.lat, mechanicPoint?.lng, nearbyPoints, showRoute, isSearching, zoom]);
+  }, [customerPoint?.lat, customerPoint?.lng, mechanicPoint?.lat, mechanicPoint?.lng, nearbyPoints, showRoute, routeGeometry, isSearching, zoom]);
 
 
 

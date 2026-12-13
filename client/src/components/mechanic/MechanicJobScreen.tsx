@@ -47,6 +47,10 @@ export const MechanicJobScreen: React.FC<MechanicJobScreenProps> = ({
   const [chargeAmount, setChargeAmount] = useState(0);
 
   const [gpsActive, setGpsActive] = useState<boolean>(false);
+  const [gpsError, setGpsError] = useState<string | null>(null);
+  const [statusError, setStatusError] = useState<string | null>(null);
+  const [checkedEquipment, setCheckedEquipment] = useState<string[]>([]);
+  const [equipmentSaving, setEquipmentSaving] = useState(false);
 
   const fetchJob = async () => {
     try {
@@ -56,6 +60,15 @@ export const MechanicJobScreen: React.FC<MechanicJobScreenProps> = ({
       setDiagnosisNotes(res.booking.mechanicDiagnosisNotes || '');
       setWorkPerformed(res.booking.workPerformed || '');
       setLabourCharge(res.booking.pricing.labour);
+      if (res.booking.equipmentChecklist && res.booking.equipmentChecklist.length > 0) {
+        setCheckedEquipment(prev =>
+          prev.length > 0
+            ? prev
+            : res.booking.equipmentChecklist!.filter(i => i.confirmed || i.availableInInventory).map(i => i.name)
+        );
+      } else if (res.booking.aiDiagnosis?.requiredEquipment) {
+        setCheckedEquipment(prev => prev.length > 0 ? prev : res.booking.aiDiagnosis.requiredEquipment);
+      }
     } catch (err) {
       console.error(err);
     } finally {
@@ -71,17 +84,25 @@ export const MechanicJobScreen: React.FC<MechanicJobScreenProps> = ({
 
   // Genuine device GPS tracking while on active job
   useEffect(() => {
-    if (!navigator.geolocation || !booking || ['payment_completed', 'cancelled'].includes(booking.status)) return;
+    if (!booking || ['completed', 'repair_completed', 'payment_completed', 'cancelled'].includes(booking.status)) return;
+    if (!navigator.geolocation) {
+      setGpsActive(false);
+      setGpsError('Browser geolocation unavailable; live telemetry paused.');
+      api.updateMechanicStatus(booking.mechanicId, true, undefined, undefined, undefined, true).catch(() => {});
+      return;
+    }
 
     const watchId = navigator.geolocation.watchPosition(
       (pos) => {
         setGpsActive(true);
-        const { latitude, longitude } = pos.coords;
-        api.updateMechanicStatus(booking.mechanicId, true, latitude, longitude).catch(() => {});
+        setGpsError(null);
+        const { latitude, longitude, accuracy } = pos.coords;
+        api.updateMechanicStatus(booking.mechanicId, true, latitude, longitude, accuracy).catch(() => {});
       },
       (err) => {
         setGpsActive(false);
-        console.warn('Mechanic GPS telemetry signal note:', err.message);
+        setGpsError(err.message || 'GPS signal lost.');
+        api.updateMechanicStatus(booking.mechanicId, true, undefined, undefined, undefined, true).catch(() => {});
       },
       { enableHighAccuracy: true, maximumAge: 10000, timeout: 15000 }
     );
@@ -91,7 +112,32 @@ export const MechanicJobScreen: React.FC<MechanicJobScreenProps> = ({
     };
   }, [booking?.id, booking?.status]);
 
+  const toggleEquipmentItem = (itemName: string) => {
+    setCheckedEquipment(prev =>
+      prev.includes(itemName) ? prev.filter(i => i !== itemName) : [...prev, itemName]
+    );
+  };
+
+  const handleConfirmEquipment = async (acknowledgeMissing: boolean = false) => {
+    if (!booking) return;
+    setEquipmentSaving(true);
+    setStatusError(null);
+    try {
+      const res = await api.confirmBookingEquipment(booking.id, checkedEquipment, acknowledgeMissing);
+      setBooking(res.booking);
+    } catch (err: any) {
+      setStatusError(err?.message || 'Please confirm all required equipment items before dispatch.');
+    } finally {
+      setEquipmentSaving(false);
+    }
+  };
+
   const handleUpdateStatus = async (newStatus: BookingStatus, note?: string) => {
+    setStatusError(null);
+    if ((newStatus === 'travelling' || newStatus === 'en_route') && booking && !booking.equipmentConfirmed) {
+      setStatusError('Please confirm the Pre-Dispatch Equipment Checklist below before going En Route.');
+      return;
+    }
     try {
       let lat: number | undefined = undefined;
       let lng: number | undefined = undefined;
@@ -103,14 +149,15 @@ export const MechanicJobScreen: React.FC<MechanicJobScreenProps> = ({
           lat = pos.coords.latitude;
           lng = pos.coords.longitude;
           setGpsActive(true);
+          setGpsError(null);
         } catch {
           // ignore error
         }
       }
-      const res = await api.updateBookingStatus(bookingId, newStatus, note, lat, lng);
+      const res = await api.updateBookingStatus(bookingId, newStatus, note, lat, lng, checkedEquipment);
       setBooking(res.booking);
-    } catch (err) {
-      console.error(err);
+    } catch (err: any) {
+      setStatusError(err?.message || 'Unable to update booking status.');
     }
   };
 
@@ -202,7 +249,9 @@ export const MechanicJobScreen: React.FC<MechanicJobScreenProps> = ({
 
         <div className="flex items-center gap-2 shrink-0 flex-wrap">
           <a
-            href={`https://www.google.com/maps/dir/?api=1&origin=${booking.mechanicLat || 19.0760},${booking.mechanicLng || 72.8777}&destination=${booking.customerLat},${booking.customerLng}`}
+            href={booking.mechanicLat && booking.mechanicLng
+              ? `https://www.google.com/maps/dir/?api=1&origin=${booking.mechanicLat},${booking.mechanicLng}&destination=${booking.customerLat},${booking.customerLng}`
+              : `https://www.google.com/maps/dir/?api=1&destination=${booking.customerLat},${booking.customerLng}`}
             target="_blank"
             rel="noreferrer"
             className="px-3.5 py-2 rounded-xl bg-[#38BDF8]/15 hover:bg-[#38BDF8]/25 text-[#38BDF8] border border-[#38BDF8]/40 text-xs font-bold flex items-center gap-1.5 transition-colors"
@@ -233,6 +282,20 @@ export const MechanicJobScreen: React.FC<MechanicJobScreenProps> = ({
         </div>
       </div>
 
+      {gpsError && (
+        <div className="p-3 rounded-2xl bg-amber-500/15 border border-amber-500/40 text-amber-200 text-xs flex items-center gap-2">
+          <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+          <span>GPS Disconnected: {gpsError} Customer sees your last recorded coordinates until GPS resumes.</span>
+        </div>
+      )}
+
+      {statusError && (
+        <div className="p-3 rounded-2xl bg-red-500/15 border border-red-500/40 text-red-200 text-xs flex items-center gap-2">
+          <AlertTriangle className="w-4 h-4 text-red-400 shrink-0" />
+          <span>{statusError}</span>
+        </div>
+      )}
+
       {/* STATUS CONTROLLER BUTTONS (Section 10) */}
       <div className="p-5 rounded-3xl bg-[#111A2E] border border-[#1E2C48] space-y-3">
         <h3 className="text-xs font-bold uppercase tracking-wider text-[#FFB51B] font-heading">
@@ -240,9 +303,10 @@ export const MechanicJobScreen: React.FC<MechanicJobScreenProps> = ({
         </h3>
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
           <button
-            onClick={() => handleUpdateStatus('travelling', 'Mechanic is en route with equipment and telemetry')}
-            className={`p-3 rounded-xl border text-xs font-bold transition-all ${
-              ['travelling', 'arrived', 'diagnosis_started', 'repair_in_progress', 'repair_completed', 'payment_completed'].includes(booking.status)
+            disabled={['en_route', 'travelling', 'arrived', 'diagnosis_started', 'in_progress', 'repair_in_progress', 'completed', 'repair_completed', 'payment_completed', 'cancelled'].includes(booking.status)}
+            onClick={() => handleUpdateStatus('travelling', 'Mechanic is en route with confirmed equipment and live telemetry')}
+            className={`p-3 rounded-xl border text-xs font-bold transition-all disabled:cursor-not-allowed ${
+              ['en_route', 'travelling', 'arrived', 'diagnosis_started', 'in_progress', 'repair_in_progress', 'completed', 'repair_completed', 'payment_completed'].includes(booking.status)
                 ? 'bg-[#10B981]/20 border-[#10B981]/40 text-[#10B981]'
                 : 'bg-[#080D1C] border-[#1E2C48] hover:border-[#FFB51B] text-[#94A3B8] hover:text-[#F1F5F9]'
             }`}
@@ -251,33 +315,36 @@ export const MechanicJobScreen: React.FC<MechanicJobScreenProps> = ({
           </button>
 
           <button
+            disabled={!['accepted', 'preparing_equipment', 'en_route', 'travelling'].includes(booking.status)}
             onClick={() => handleUpdateStatus('arrived', 'Mechanic has arrived at breakdown site')}
-            className={`p-3 rounded-xl border text-xs font-bold transition-all ${
-              ['arrived', 'diagnosis_started', 'repair_in_progress', 'repair_completed', 'payment_completed'].includes(booking.status)
+            className={`p-3 rounded-xl border text-xs font-bold transition-all disabled:cursor-not-allowed ${
+              ['arrived', 'diagnosis_started', 'in_progress', 'repair_in_progress', 'completed', 'repair_completed', 'payment_completed'].includes(booking.status)
                 ? 'bg-[#10B981]/20 border-[#10B981]/40 text-[#10B981]'
-                : 'bg-[#080D1C] border-[#1E2C48] hover:border-[#FFB51B] text-[#94A3B8] hover:text-[#F1F5F9]'
+                : 'bg-[#080D1C] border-[#1E2C48] hover:border-[#FFB51B] text-[#94A3B8] hover:text-[#F1F5F9] disabled:opacity-50'
             }`}
           >
             2. Arrived on Site
           </button>
 
           <button
+            disabled={!['arrived', 'diagnosis_started'].includes(booking.status)}
             onClick={() => handleUpdateStatus('repair_in_progress', 'Roadside component replacement & repair in progress')}
-            className={`p-3 rounded-xl border text-xs font-bold transition-all ${
-              ['repair_in_progress', 'repair_completed', 'payment_completed'].includes(booking.status)
+            className={`p-3 rounded-xl border text-xs font-bold transition-all disabled:cursor-not-allowed ${
+              ['in_progress', 'repair_in_progress', 'completed', 'repair_completed', 'payment_completed'].includes(booking.status)
                 ? 'bg-[#10B981]/20 border-[#10B981]/40 text-[#10B981]'
-                : 'bg-[#080D1C] border-[#1E2C48] hover:border-[#FFB51B] text-[#94A3B8] hover:text-[#F1F5F9]'
+                : 'bg-[#080D1C] border-[#1E2C48] hover:border-[#FFB51B] text-[#94A3B8] hover:text-[#F1F5F9] disabled:opacity-50'
             }`}
           >
             3. In Progress
           </button>
 
           <button
+            disabled={!['arrived', 'diagnosis_started', 'in_progress', 'repair_in_progress'].includes(booking.status)}
             onClick={() => handleUpdateStatus('repair_completed', 'Roadside repair successfully completed and verified')}
-            className={`p-3 rounded-xl border text-xs font-bold transition-all ${
-              ['repair_completed', 'payment_completed'].includes(booking.status)
+            className={`p-3 rounded-xl border text-xs font-bold transition-all disabled:cursor-not-allowed ${
+              ['completed', 'repair_completed', 'payment_completed'].includes(booking.status)
                 ? 'bg-[#10B981]/20 border-[#10B981]/40 text-[#10B981]'
-                : 'bg-[#FFB51B] hover:bg-[#FFD166] text-[#080D1C] font-extrabold btn-primary-amber'
+                : 'bg-[#FFB51B] hover:bg-[#FFD166] text-[#080D1C] font-extrabold btn-primary-amber disabled:opacity-50'
             }`}
           >
             4. Completed
@@ -326,18 +393,76 @@ export const MechanicJobScreen: React.FC<MechanicJobScreenProps> = ({
               )}
             </div>
 
-            {/* Recommended Equipment Checklist */}
-            <div className="pt-3 border-t border-[#1E2C48] space-y-1.5 text-xs">
-              <span className="text-[10px] uppercase font-bold text-[#94A3B8] font-heading">
-                AI Pre-Dispatched Equipment Checklist:
-              </span>
-              <div className="flex flex-wrap gap-1.5">
-                {booking.aiDiagnosis?.requiredEquipment.map((eq, i) => (
-                  <span key={i} className="text-[11px] px-2.5 py-1 rounded-lg bg-[#080D1C] border border-[#1E2C48] text-[#FFD166] font-medium">
-                    ✓ {eq}
+            {/* Recommended Equipment Checklist (Interactive Pre-Dispatch Confirmation) */}
+            <div className="pt-3 border-t border-[#1E2C48] space-y-2.5 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[10px] uppercase font-bold text-[#94A3B8] font-heading">
+                  Pre-Dispatch Equipment Checklist ({checkedEquipment.length}/{booking.aiDiagnosis?.requiredEquipment?.length || 0} confirmed)
+                </span>
+                {booking.equipmentConfirmed ? (
+                  <span className="text-[10px] px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 font-bold">
+                    ✓ Equipment Confirmed
                   </span>
-                ))}
+                ) : (
+                  <span className="text-[10px] px-2 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30 font-bold">
+                    Action Required Before Dispatch
+                  </span>
+                )}
               </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                {(booking.equipmentChecklist || (booking.aiDiagnosis?.requiredEquipment || []).map(name => ({ name, confirmed: false, availableInInventory: true }))).map((item, i) => {
+                  const isChecked = checkedEquipment.includes(item.name);
+                  return (
+                    <label
+                      key={i}
+                      className={`flex items-center justify-between gap-2 px-3 py-2 rounded-xl border cursor-pointer transition-colors ${
+                        isChecked
+                          ? 'bg-emerald-950/30 border-emerald-500/40 text-emerald-200'
+                          : 'bg-[#080D1C] border-[#1E2C48] text-slate-300'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2 min-w-0">
+                        <input
+                          type="checkbox"
+                          checked={isChecked}
+                          onChange={() => toggleEquipmentItem(item.name)}
+                          className="accent-amber-500 rounded"
+                        />
+                        <span className="text-[11px] font-medium truncate">{item.name}</span>
+                      </div>
+                      {!item.availableInInventory && (
+                        <span className="text-[9px] px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 shrink-0">
+                          Not in kit
+                        </span>
+                      )}
+                    </label>
+                  );
+                })}
+              </div>
+
+              {!booking.equipmentConfirmed && (
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    disabled={equipmentSaving}
+                    onClick={() => handleConfirmEquipment(false)}
+                    className="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-slate-950 font-extrabold text-[11px] transition-colors"
+                  >
+                    {equipmentSaving ? 'Confirming...' : 'Confirm Packed Equipment'}
+                  </button>
+                  {booking.missingEquipment && booking.missingEquipment.length > 0 && (
+                    <button
+                      type="button"
+                      disabled={equipmentSaving}
+                      onClick={() => handleConfirmEquipment(true)}
+                      className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-amber-300 border border-amber-500/30 font-bold text-[11px]"
+                    >
+                      Acknowledge Missing & Confirm
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
           </div>
 
@@ -553,7 +678,7 @@ export const MechanicJobScreen: React.FC<MechanicJobScreenProps> = ({
               )}
             </div>
 
-            {booking.status === 'repair_completed' && (
+            {(booking.status === 'repair_completed' || booking.status === 'completed') && (
               <div className="p-2.5 rounded-xl bg-[#10B981]/15 border border-[#10B981]/30 text-[#10B981] font-bold text-center font-heading">
                 Repair Completed — Waiting for Customer Payment
               </div>

@@ -1,28 +1,43 @@
-import { Router, Request, Response } from 'express';
+import { Router, Response } from 'express';
 import { db } from '../services/db';
 import { Vehicle } from '../types';
-import { optionalAuth, AuthenticatedRequest } from '../middleware/auth';
+import { authenticateToken, AuthenticatedRequest } from '../middleware/auth';
 
 const router = Router();
 
-// Get vehicles for a customer
-router.get('/', optionalAuth, (req: Request, res: Response) => {
-  const customerId = (req.query.customerId as string) || (req as AuthenticatedRequest).user?.id || (req.headers['x-user-id'] as string);
-  if (!customerId) {
-    return res.status(400).json({ success: false, message: 'customerId is required' });
+// Get vehicles for authenticated customer (or admin)
+router.get('/', authenticateToken, (req: AuthenticatedRequest, res: Response) => {
+  const caller = req.user!;
+  const requestedCustomerId = req.query.customerId as string | undefined;
+
+  if (requestedCustomerId && requestedCustomerId !== caller.id && caller.role !== 'admin') {
+    return res.status(403).json({
+      success: false,
+      message: 'Forbidden: You cannot view another customer\'s vehicles.'
+    });
   }
 
-  const vehicles = db.getVehiclesByCustomer(customerId);
+  const targetCustomerId = caller.role === 'admin' && requestedCustomerId ? requestedCustomerId : caller.id;
+  const vehicles = db.getVehiclesByCustomer(targetCustomerId);
   res.json({ success: true, vehicles });
 });
 
 // Add a new vehicle
-router.post('/', optionalAuth, (req: Request, res: Response) => {
+router.post('/', authenticateToken, (req: AuthenticatedRequest, res: Response) => {
+  const caller = req.user!;
   const { customerId: bodyCustomerId, type, make, model, year, regNo, licensePlate, fuelType, color, odometerKm } = req.body;
-  const customerId = bodyCustomerId || (req as AuthenticatedRequest).user?.id || (req.headers['x-user-id'] as string);
+
+  if (bodyCustomerId && bodyCustomerId !== caller.id && caller.role !== 'admin') {
+    return res.status(403).json({
+      success: false,
+      message: 'Forbidden: Cannot add a vehicle to another customer account.'
+    });
+  }
+
+  const customerId = caller.role === 'admin' && bodyCustomerId ? bodyCustomerId : caller.id;
   const effectiveRegNo = regNo || licensePlate;
 
-  if (!customerId || !make || !model || !effectiveRegNo) {
+  if (!make || !model || !effectiveRegNo) {
     return res.status(400).json({ success: false, message: 'Missing required vehicle fields (make, model, regNo/licensePlate)' });
   }
 
@@ -44,9 +59,18 @@ router.post('/', optionalAuth, (req: Request, res: Response) => {
   res.status(201).json({ success: true, vehicle: newVehicle });
 });
 
-// Update vehicle details
-router.put('/:id', (req: Request, res: Response) => {
+// Update vehicle details (owner or admin)
+router.put('/:id', authenticateToken, (req: AuthenticatedRequest, res: Response) => {
   const { id } = req.params;
+  const caller = req.user!;
+  const existing = db.getVehicle(id);
+  if (!existing) {
+    return res.status(404).json({ success: false, message: 'Vehicle not found' });
+  }
+  if (existing.customerId !== caller.id && caller.role !== 'admin') {
+    return res.status(403).json({ success: false, message: 'Forbidden: You do not own this vehicle.' });
+  }
+
   const { type, make, model, year, regNo, fuelType, color, odometerKm, lastServiceDate } = req.body;
 
   const updates: Partial<Vehicle> = {};
@@ -61,20 +85,22 @@ router.put('/:id', (req: Request, res: Response) => {
   if (lastServiceDate) updates.lastServiceDate = lastServiceDate;
 
   const updated = db.updateVehicle(id, updates);
-  if (!updated) {
-    return res.status(404).json({ success: false, message: 'Vehicle not found' });
-  }
-
   res.json({ success: true, vehicle: updated });
 });
 
-// Delete vehicle
-router.delete('/:id', (req: Request, res: Response) => {
+// Delete vehicle (owner or admin)
+router.delete('/:id', authenticateToken, (req: AuthenticatedRequest, res: Response) => {
   const { id } = req.params;
-  const deleted = db.deleteVehicle(id);
-  if (!deleted) {
+  const caller = req.user!;
+  const existing = db.getVehicle(id);
+  if (!existing) {
     return res.status(404).json({ success: false, message: 'Vehicle not found' });
   }
+  if (existing.customerId !== caller.id && caller.role !== 'admin') {
+    return res.status(403).json({ success: false, message: 'Forbidden: You do not own this vehicle.' });
+  }
+
+  db.deleteVehicle(id);
   res.json({ success: true, message: 'Vehicle removed successfully' });
 });
 

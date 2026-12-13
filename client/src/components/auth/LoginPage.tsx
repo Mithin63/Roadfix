@@ -63,6 +63,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onSuccess, onClose }) => {
 
   // Reset password form state
   const [resetEmail, setResetEmail] = useState('');
+  const [resetPhone, setResetPhone] = useState('');
   const [resetPassword, setResetPassword] = useState('');
 
   // Register form state
@@ -125,7 +126,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onSuccess, onClose }) => {
     setLoading(true);
 
     try {
-      await api.resetPassword(resetEmail.trim(), resetPassword);
+      await api.resetPassword(resetEmail.trim(), resetPassword, resetPhone.trim());
       await login(resetEmail.trim(), resetPassword);
       setSuccessMsg('Password successfully updated! Opening Roadfix...');
       setTimeout(() => {
@@ -936,6 +937,29 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onSuccess, onClose }) => {
                       value={resetEmail}
                       onChange={(e) => setResetEmail(e.target.value)}
                       placeholder="e.g. mithin@example.com"
+                      className={`w-full pl-10 pr-4 py-2.5 rounded-lg font-mono text-xs focus:outline-none transition-all duration-200 ${
+                        isDark
+                          ? 'bg-[#121824] border border-[#1E2638] text-white focus:border-[#F59E0B] focus:ring-2 focus:ring-[#F59E0B]/30'
+                          : 'bg-white border-2 border-[#111215] text-[#111215] shadow-[2px_2px_0px_#111215] focus:border-[#F59E0B] focus:ring-2 focus:ring-[#F59E0B]/30'
+                      }`}
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className={`block font-mono text-xs uppercase font-bold mb-1 ${
+                    isDark ? 'text-slate-300' : 'text-[#111215]'
+                  }`}>
+                    Registered Phone Number (Verification)
+                  </label>
+                  <div className="relative">
+                    <Phone className="w-4 h-4 text-slate-400 absolute left-3.5 top-3" />
+                    <input
+                      type="tel"
+                      required
+                      value={resetPhone}
+                      onChange={(e) => setResetPhone(e.target.value)}
+                      placeholder="e.g. +91 98201 44552 (last 4+ digits)"
                       className={`w-full pl-10 pr-4 py-2.5 rounded-lg font-mono text-xs focus:outline-none transition-all duration-200 ${
                         isDark
                           ? 'bg-[#121824] border border-[#1E2638] text-white focus:border-[#F59E0B] focus:ring-2 focus:ring-[#F59E0B]/30'

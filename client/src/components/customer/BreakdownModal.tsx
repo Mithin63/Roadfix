@@ -44,6 +44,12 @@ import {
 } from 'lucide-react';
 
 import { VehicleFormFields, VehicleFormData } from '../common/VehicleFormFields';
+import {
+  reverseGeocodeCoords,
+  forwardGeocodeAddress,
+  isValidClientCoordinates,
+  formatRelativeTime
+} from '../../utils/geo';
 
 interface BreakdownModalProps {
   isOpen: boolean;
@@ -81,6 +87,15 @@ export const BreakdownModal: React.FC<BreakdownModalProps> = ({
     lat: activeLocation.lat,
     lng: activeLocation.lng
   });
+  const [locationSource, setLocationSource] = useState<'gps' | 'manual_pin' | 'geocoded_address'>(
+    activeLocation.locationSource === 'unverified' ? 'gps' : activeLocation.locationSource
+  );
+  const [locationVerified, setLocationVerified] = useState<boolean>(
+    activeLocation.isRealGps || activeLocation.locationSource === 'manual_pin' || activeLocation.locationSource === 'geocoded_address'
+  );
+  const [locationError, setLocationError] = useState<string | null>(null);
+  const [isGeocoding, setIsGeocoding] = useState(false);
+  const [addressDirty, setAddressDirty] = useState(false);
 
   // Step 2: Vehicle (Starts blank with auto-suggestions)
   const [vehicles, setVehicles] = useState<Vehicle[]>([]);
@@ -120,16 +135,22 @@ export const BreakdownModal: React.FC<BreakdownModalProps> = ({
   const [isMatching, setIsMatching] = useState(false);
   const [matchedMechanics, setMatchedMechanics] = useState<MechanicMatchResult[]>([]);
   const [selectedMechanic, setSelectedMechanic] = useState<MechanicMatchResult | null>(null);
+  const [matchFallbackReason, setMatchFallbackReason] = useState<string | null>(null);
+  const [matchSuggestions, setMatchSuggestions] = useState<string[]>([]);
 
   // Step 6: Confirmation
   const [isSubmittingBooking, setIsSubmittingBooking] = useState(false);
   const [bookingError, setBookingError] = useState<string | null>(null);
 
-  // Sync coords if activeLocation changes
+  // Sync coords if activeLocation changes from real GPS
   useEffect(() => {
-    if (activeLocation.lat && activeLocation.lng) {
+    if (activeLocation.lat && activeLocation.lng && activeLocation.isRealGps) {
       setCoords({ lat: activeLocation.lat, lng: activeLocation.lng });
       setLocationAddress(activeLocation.address);
+      setLocationSource('gps');
+      setLocationVerified(true);
+      setAddressDirty(false);
+      setLocationError(null);
     }
   }, [activeLocation]);
 
@@ -163,7 +184,72 @@ export const BreakdownModal: React.FC<BreakdownModalProps> = ({
 
   if (!isOpen) return null;
 
+  const handleLookupAddress = async () => {
+    if (!locationAddress.trim()) {
+      setLocationError('Please enter a street, landmark, or area name to locate on the map.');
+      return;
+    }
+    setIsGeocoding(true);
+    setLocationError(null);
+    const result = await forwardGeocodeAddress(locationAddress);
+    setIsGeocoding(false);
+    if (!result) {
+      setLocationError('Could not find that address on the map. Please click directly on the map to pin your exact spot.');
+      return;
+    }
+    setCoords({ lat: result.lat, lng: result.lng });
+    setLocationAddress(result.displayName);
+    setLocationSource('geocoded_address');
+    setLocationVerified(true);
+    setAddressDirty(false);
+    setActiveLocation({
+      lat: result.lat,
+      lng: result.lng,
+      address: result.displayName,
+      isRealGps: false,
+      locationSource: 'geocoded_address',
+      timestamp: Date.now()
+    });
+  };
+
+  const handleMapPinSelect = async (lat: number, lng: number) => {
+    if (!isValidClientCoordinates(lat, lng)) {
+      setLocationError('Selected map coordinates are invalid.');
+      return;
+    }
+    setLocationError(null);
+    setCoords({ lat, lng });
+    setLocationSource('manual_pin');
+    setLocationVerified(true);
+    setAddressDirty(false);
+    setIsGeocoding(true);
+    const resolvedAddr = await reverseGeocodeCoords(lat, lng);
+    setIsGeocoding(false);
+    setLocationAddress(resolvedAddr);
+    setActiveLocation({
+      lat,
+      lng,
+      address: resolvedAddr,
+      isRealGps: false,
+      locationSource: 'manual_pin',
+      timestamp: Date.now()
+    });
+  };
+
   const handleNextToVehicle = () => {
+    if (!isValidClientCoordinates(coords.lat, coords.lng)) {
+      setLocationError('Valid GPS coordinates are required. Enable GPS, search an address, or click on the map to pin.');
+      return;
+    }
+    if (!locationVerified) {
+      setLocationError('GPS is unavailable or denied. Please click directly on the map or use "Find on Map" to confirm your breakdown location.');
+      return;
+    }
+    if (!locationAddress.trim()) {
+      setLocationError('Please provide or confirm the location address.');
+      return;
+    }
+    setLocationError(null);
     setCurrentStep(2);
   };
 
@@ -359,8 +445,12 @@ export const BreakdownModal: React.FC<BreakdownModalProps> = ({
         requiredEquipment: diagnosis.requiredEquipment
       });
       setMatchedMechanics(res.matches || []);
+      setMatchFallbackReason(res.fallbackApplied ? (res.fallbackReason || 'Fallback matching applied') : null);
+      setMatchSuggestions(res.suggestions || []);
       if (res.matches && res.matches.length > 0) {
         setSelectedMechanic(res.matches[0]);
+      } else {
+        setSelectedMechanic(null);
       }
     } catch (err) {
       console.error(err);
@@ -415,6 +505,9 @@ export const BreakdownModal: React.FC<BreakdownModalProps> = ({
         customerLat: coords.lat,
         customerLng: coords.lng,
         customerAddress: locationAddress || 'Current Roadside Location',
+        locationAccuracyMeters: locationSource === 'gps' ? activeLocation.accuracy : undefined,
+        locationSource,
+        locationUpdatedAt: activeLocation.timestamp ? new Date(activeLocation.timestamp).toISOString() : new Date().toISOString(),
         mediaUrls: uploadedPhotoUrl ? [uploadedPhotoUrl] : [],
         aiDiagnosis: diagnosis || undefined
       });
@@ -490,7 +583,7 @@ export const BreakdownModal: React.FC<BreakdownModalProps> = ({
                     Where are you currently stranded?
                   </h3>
                   <p className="text-xs text-slate-400 mt-0.5">
-                    GPS detected coordinates are used for rapid dispatch. You can also pin directly on the map.
+                    GPS detected coordinates are used for rapid dispatch. If GPS is off, search an address or click on the map to pin.
                   </p>
                 </div>
                 <button
@@ -498,20 +591,90 @@ export const BreakdownModal: React.FC<BreakdownModalProps> = ({
                   onClick={detectLocation}
                   className="px-3 py-1.5 rounded-lg bg-amber-500/10 hover:bg-amber-500/20 text-amber-300 border border-amber-500/30 text-xs font-semibold self-start sm:self-auto transition-colors"
                 >
-                  Refresh GPS
+                  {activeLocation.status === 'detecting' ? 'Detecting GPS...' : 'Refresh GPS'}
                 </button>
               </div>
 
-              {/* Address input */}
-              <div className="relative">
+              {/* GPS Telemetry Status Bar */}
+              <div className="flex flex-wrap items-center gap-2 text-[11px] bg-slate-950/70 border border-slate-800 rounded-xl px-3 py-2">
+                <span className={`px-2 py-0.5 rounded font-bold uppercase ${
+                  locationSource === 'gps' && activeLocation.isRealGps
+                    ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
+                    : locationVerified
+                    ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/30'
+                    : 'bg-red-500/20 text-red-300 border border-red-500/30'
+                }`}>
+                  {locationSource === 'gps' && activeLocation.isRealGps
+                    ? 'Live GPS'
+                    : locationSource === 'manual_pin' && locationVerified
+                    ? 'Manual Map Pin'
+                    : locationSource === 'geocoded_address' && locationVerified
+                    ? 'Address Geocoded'
+                    : 'GPS Unavailable'}
+                </span>
+                <span className="font-mono text-slate-300">
+                  {coords.lat.toFixed(5)}, {coords.lng.toFixed(5)}
+                </span>
+                {locationSource === 'gps' && activeLocation.accuracy !== undefined && (
+                  <span className={`font-mono px-1.5 py-0.5 rounded ${
+                    activeLocation.accuracy > 150
+                      ? 'bg-amber-500/20 text-amber-300'
+                      : 'bg-emerald-500/15 text-emerald-300'
+                  }`}>
+                    Accuracy ±{Math.round(activeLocation.accuracy)}m
+                    {activeLocation.accuracy > 150 ? ' (Low — verify pin)' : ''}
+                  </span>
+                )}
+                {activeLocation.timestamp && (
+                  <span className="text-slate-400 ml-auto">
+                    Updated: {formatRelativeTime(activeLocation.timestamp)}
+                  </span>
+                )}
+              </div>
+
+              {(activeLocation.status === 'denied' || activeLocation.status === 'unavailable') && !locationVerified && (
+                <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/40 text-amber-200 text-xs flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                  <span>
+                    {activeLocation.errorMsg || 'GPS is unavailable.'} Enter an address and click <strong>Find on Map</strong>, or click directly on the map below to pin your breakdown location.
+                  </span>
+                </div>
+              )}
+
+              {/* Address input with manual forward geocoding */}
+              <div className="flex flex-col sm:flex-row gap-2">
                 <input
                   type="text"
                   value={locationAddress}
-                  onChange={(e) => setLocationAddress(e.target.value)}
+                  onChange={(e) => {
+                    setLocationAddress(e.target.value);
+                    setAddressDirty(true);
+                  }}
                   placeholder="Enter current roadside location or landmark..."
-                  className="w-full px-4 py-3 rounded-xl bg-slate-950 border border-slate-700 text-sm text-white focus:outline-none focus:border-amber-400"
+                  className="flex-1 px-4 py-3 rounded-xl bg-slate-950 border border-slate-700 text-sm text-white focus:outline-none focus:border-amber-400"
                 />
+                <button
+                  type="button"
+                  disabled={isGeocoding}
+                  onClick={handleLookupAddress}
+                  className="px-4 py-3 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-amber-300 border border-slate-700 text-xs font-bold whitespace-nowrap transition-colors"
+                >
+                  {isGeocoding ? 'Locating...' : 'Find on Map'}
+                </button>
               </div>
+
+              {addressDirty && (
+                <div className="text-[11px] text-amber-300 flex items-center justify-between gap-2 px-1">
+                  <span>Address text changed — click "Find on Map" if you want coordinates updated to match this address.</span>
+                </div>
+              )}
+
+              {locationError && (
+                <div className="p-3 rounded-xl bg-red-950/70 border border-red-500/50 text-red-200 text-xs flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />
+                  <span>{locationError}</span>
+                </div>
+              )}
 
               {/* Leaflet map with customer marker */}
               <MapLeaflet
@@ -524,10 +687,7 @@ export const BreakdownModal: React.FC<BreakdownModalProps> = ({
                   subtitle: locationAddress,
                   type: 'customer'
                 }}
-                onLocationSelect={(lat, lng) => {
-                  setCoords({ lat, lng });
-                  setLocationAddress(`Custom Pinned Location (${lat.toFixed(4)}, ${lng.toFixed(4)})`);
-                }}
+                onLocationSelect={handleMapPinSelect}
                 height="320px"
               />
 
@@ -1094,9 +1254,26 @@ export const BreakdownModal: React.FC<BreakdownModalProps> = ({
                 </div>
               ) : (
                 <div className="space-y-3 max-h-[380px] overflow-y-auto pr-1">
+                  {matchFallbackReason && (
+                    <div className="p-3.5 rounded-2xl bg-amber-500/10 border border-amber-500/40 text-amber-200 text-xs space-y-1">
+                      <div className="font-bold flex items-center gap-1.5 text-amber-300">
+                        <AlertTriangle className="w-4 h-4 shrink-0" />
+                        <span>{matchFallbackReason}</span>
+                      </div>
+                      {matchSuggestions.length > 0 && (
+                        <ul className="list-disc list-inside text-[11px] text-amber-100/90 space-y-0.5">
+                          {matchSuggestions.map((s, idx) => (
+                            <li key={idx}>{s}</li>
+                          ))}
+                        </ul>
+                      )}
+                    </div>
+                  )}
+
                   {matchedMechanics.length === 0 ? (
-                    <div className="p-8 text-center text-slate-400 text-xs">
-                      No online mechanics within range. Please expand service area or contact SOS.
+                    <div className="p-8 text-center text-slate-400 text-xs space-y-2 bg-slate-950/60 rounded-2xl border border-slate-800">
+                      <p className="font-bold text-slate-200">No suitable mechanics are currently available.</p>
+                      <p>Please check your pinned location, retry shortly, or trigger Emergency SOS for immediate towing & highway patrol helplines.</p>
                     </div>
                   ) : (
                     matchedMechanics.map((mech) => {
@@ -1118,7 +1295,7 @@ export const BreakdownModal: React.FC<BreakdownModalProps> = ({
                               className="w-12 h-12 rounded-xl object-cover ring-2 ring-slate-800 shrink-0"
                             />
                             <div>
-                              <div className="flex items-center gap-2">
+                              <div className="flex items-center gap-2 flex-wrap">
                                 <h4 className="font-bold text-sm text-white">{mech.name}</h4>
                                 {mech.isVerified && (
                                   <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 text-[10px] font-bold">
@@ -1126,27 +1303,50 @@ export const BreakdownModal: React.FC<BreakdownModalProps> = ({
                                     Verified
                                   </span>
                                 )}
+                                <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-800 text-amber-300 border border-slate-700">
+                                  Match {mech.matchingScore}%
+                                </span>
+                                {mech.isFallback && (
+                                  <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30">
+                                    Fallback
+                                  </span>
+                                )}
                               </div>
                               <p className="text-xs text-slate-400">{mech.workshopName}</p>
 
-                              <div className="flex items-center gap-3 text-xs text-slate-300 mt-1.5 flex-wrap">
+                              <div className="flex items-center gap-2.5 text-xs text-slate-300 mt-1.5 flex-wrap">
                                 <span className="text-amber-400 font-bold">★ {mech.rating}</span>
                                 <span>({mech.reviewCount} reviews)</span>
                                 <span>•</span>
                                 <span>{mech.experienceYears}y exp</span>
                                 <span>•</span>
-                                <span className="text-cyan-400 font-medium">📍 {mech.distanceKm} km</span>
+                                <span className="text-cyan-400 font-medium">
+                                  📍 {mech.roadDistanceKm ?? mech.distanceKm} km {mech.distanceSource === 'routing_service' ? '(Road)' : '(Est. road)'}
+                                </span>
+                                {mech.straightLineDistanceKm !== undefined && (
+                                  <span className="text-[10px] text-slate-500">
+                                    [{mech.straightLineDistanceKm} km straight]
+                                  </span>
+                                )}
                                 <span>•</span>
                                 <span className="text-emerald-400 font-bold">⏱️ ~{mech.etaMinutes} mins ETA</span>
                               </div>
 
                               <div className="flex flex-wrap gap-1.5 mt-2">
                                 {mech.matchedEquipment.slice(0, 3).map((eq, i) => (
-                                  <span key={i} className="text-[10px] px-2 py-0.5 rounded bg-slate-800 text-slate-300">
+                                  <span key={i} className="text-[10px] px-2 py-0.5 rounded bg-emerald-950/50 border border-emerald-500/30 text-emerald-300">
                                     ✓ {eq}
                                   </span>
                                 ))}
+                                {mech.missingEquipment && mech.missingEquipment.slice(0, 2).map((eq, i) => (
+                                  <span key={`m-${i}`} className="text-[10px] px-2 py-0.5 rounded bg-amber-950/60 border border-amber-500/30 text-amber-300">
+                                    ⚠ Missing: {eq}
+                                  </span>
+                                ))}
                               </div>
+                              {mech.fallbackReason && (
+                                <p className="text-[10px] text-amber-300/90 mt-1.5">Note: {mech.fallbackReason}</p>
+                              )}
                             </div>
                           </div>
 

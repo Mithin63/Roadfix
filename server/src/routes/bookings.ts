@@ -1,46 +1,149 @@
-import { Router, Request, Response } from 'express';
-import { db, calculateDistanceKm } from '../services/db';
-import { Booking, BookingStatus, SparePart, AdditionalCharge, BreakdownProblem } from '../types';
+import { Router, Response } from 'express';
+import {
+  db,
+  isValidBookingStatus,
+  isValidStatusTransition
+} from '../services/db';
+import {
+  Booking,
+  BookingStatus,
+  SparePart,
+  AdditionalCharge,
+  BreakdownProblem,
+  EquipmentChecklistItem
+} from '../types';
+import { authenticateToken, AuthenticatedRequest } from '../middleware/auth';
+import {
+  validateCoordinates,
+  calculateRouteAndEta,
+  getGpsFreshnessStatus
+} from '../services/routingService';
+import { findMatchingMechanics } from '../services/matchingService';
 
 const router = Router();
 
-// Get bookings
-router.get('/', (req: Request, res: Response) => {
+function buildEquipmentChecklist(requiredEquipment: string[], mechanicEquipment: string[]): {
+  checklist: EquipmentChecklistItem[];
+  missingEquipment: string[];
+} {
+  const mechLower = (mechanicEquipment || []).map(e => e.toLowerCase());
+  const checklist: EquipmentChecklistItem[] = (requiredEquipment || []).map(eq => {
+    const tokens = eq.toLowerCase().split(/[\s/_-]+/).filter(t => t.length >= 3);
+    const available = mechLower.some(me => me.includes(eq.toLowerCase()) || eq.toLowerCase().includes(me) || tokens.some(t => me.includes(t)));
+    return {
+      name: eq,
+      confirmed: false,
+      availableInInventory: available
+    };
+  });
+  const missingEquipment = checklist.filter(c => !c.availableInInventory).map(c => c.name);
+  return { checklist, missingEquipment };
+}
+
+function enrichBookingWithLiveTelemetry(booking: Booking): Booking & { mechanicOnline?: boolean } {
+  const mechProfile = db.getMechanicProfile(booking.mechanicId);
+  const computedGpsStatus = getGpsFreshnessStatus(
+    booking.mechanicLocationUpdatedAt || mechProfile?.lastLocationUpdatedAt
+  );
+  const isDisconnected =
+    mechProfile?.isOnline === false ||
+    mechProfile?.gpsStatus === 'disconnected' ||
+    booking.mechanicGpsStatus === 'disconnected';
+  return {
+    ...booking,
+    mechanicGpsStatus: isDisconnected ? 'disconnected' : computedGpsStatus,
+    mechanicOnline: mechProfile?.isOnline
+  };
+}
+
+function canAccessBooking(user: { id: string; role: string }, booking: Booking): boolean {
+  if (user.role === 'admin') return true;
+  if (user.role === 'customer' && booking.customerId === user.id) return true;
+  if (user.role === 'mechanic' && booking.mechanicId === user.id) return true;
+  return false;
+}
+
+// Get bookings (role-scoped)
+router.get('/', authenticateToken, (req: AuthenticatedRequest, res: Response) => {
+  const caller = req.user!;
   const { customerId, mechanicId, status } = req.query;
 
   let bookings = db.getAllBookings();
 
-  if (customerId) {
-    bookings = bookings.filter(b => b.customerId === customerId);
+  if (caller.role === 'customer') {
+    if (customerId && customerId !== caller.id) {
+      return res.status(403).json({
+        success: false,
+        message: 'Forbidden: You cannot access another customer\'s bookings.'
+      });
+    }
+    bookings = bookings.filter(b => b.customerId === caller.id);
+  } else if (caller.role === 'mechanic') {
+    if (mechanicId && mechanicId !== caller.id) {
+      return res.status(403).json({
+        success: false,
+        message: 'Forbidden: You cannot access another mechanic\'s bookings.'
+      });
+    }
+    bookings = bookings.filter(b => b.mechanicId === caller.id);
+  } else {
+    // Admin may filter freely
+    if (customerId) {
+      bookings = bookings.filter(b => b.customerId === customerId);
+    }
+    if (mechanicId) {
+      bookings = bookings.filter(b => b.mechanicId === mechanicId);
+    }
   }
-  if (mechanicId) {
-    bookings = bookings.filter(b => b.mechanicId === mechanicId);
-  }
+
   if (status) {
     bookings = bookings.filter(b => b.status === status);
   }
 
-  res.json({ success: true, bookings });
+  res.json({
+    success: true,
+    bookings: bookings.map(enrichBookingWithLiveTelemetry)
+  });
 });
 
-// Get single booking
-router.get('/:id', (req: Request, res: Response) => {
+// Get single booking (strictly owner customer, assigned mechanic, or admin)
+router.get('/:id', authenticateToken, (req: AuthenticatedRequest, res: Response) => {
   const { id } = req.params;
   const booking = db.getBooking(id);
   if (!booking) {
     return res.status(404).json({ success: false, message: 'Booking not found' });
   }
 
+  if (!canAccessBooking(req.user!, booking)) {
+    return res.status(403).json({
+      success: false,
+      message: 'Forbidden: You are not authorized to view this booking or its location details.'
+    });
+  }
+
   const chat = db.getChatMessages(id);
   const invoice = db.getInvoiceByBookingId(id);
 
-  res.json({ success: true, booking, chat, invoice });
+  res.json({
+    success: true,
+    booking: enrichBookingWithLiveTelemetry(booking),
+    chat,
+    invoice
+  });
 });
 
 // Create new booking
-router.post('/', (req: Request, res: Response) => {
+router.post('/', authenticateToken, async (req: AuthenticatedRequest, res: Response) => {
+  const caller = req.user!;
+  if (caller.role === 'mechanic') {
+    return res.status(403).json({
+      success: false,
+      message: 'Mechanics cannot create customer breakdown bookings.'
+    });
+  }
+
   const {
-    customerId,
+    customerId: bodyCustomerId,
     vehicleId,
     vehicleInfo,
     problemType,
@@ -53,87 +156,76 @@ router.post('/', (req: Request, res: Response) => {
     customerLat,
     customerLng,
     customerAddress,
+    locationAccuracyMeters,
+    locationSource,
+    locationUpdatedAt,
     pickupLocation,
-    aiDiagnosis
+    aiDiagnosis,
+    allowDuplicate
   } = req.body;
 
-  const resolvedLat = customerLat !== undefined ? Number(customerLat) : (pickupLocation?.latitude !== undefined ? Number(pickupLocation.latitude) : undefined);
-  const resolvedLng = customerLng !== undefined ? Number(customerLng) : (pickupLocation?.longitude !== undefined ? Number(pickupLocation.longitude) : undefined);
-  const resolvedAddress = customerAddress || pickupLocation?.address || 'Current Breakdown Location';
-  const resolvedProblem = problemType || serviceType || (problemTypes && problemTypes[0]) || 'flat_tire';
+  // Enforce authenticated customer identity (unless admin specifies customerId)
+  if (caller.role === 'customer' && bodyCustomerId && bodyCustomerId !== caller.id) {
+    return res.status(403).json({
+      success: false,
+      message: 'Forbidden: Cannot create a booking on behalf of another customer.'
+    });
+  }
+  const customerId = caller.role === 'admin' && bodyCustomerId ? bodyCustomerId : caller.id;
+
+  const rawLat = customerLat !== undefined ? customerLat : pickupLocation?.latitude;
+  const rawLng = customerLng !== undefined ? customerLng : pickupLocation?.longitude;
+  const coordCheck = validateCoordinates(rawLat, rawLng);
+  if (!coordCheck.valid) {
+    return res.status(400).json({
+      success: false,
+      message: coordCheck.error || 'Valid customer latitude and longitude are required.'
+    });
+  }
+  const resolvedLat = coordCheck.lat!;
+  const resolvedLng = coordCheck.lng!;
+  const resolvedAddress = (customerAddress || pickupLocation?.address || '').trim();
+  if (!resolvedAddress) {
+    return res.status(400).json({
+      success: false,
+      message: 'Customer breakdown address or pinned location label is required.'
+    });
+  }
+
+  const resolvedProblem = (problemType || serviceType || (problemTypes && problemTypes[0]) || 'flat_tyre') as BreakdownProblem;
+  const resolvedProblemTypes = Array.isArray(problemTypes) && problemTypes.length > 0 ? problemTypes : [resolvedProblem];
   const resolvedDescription = problemDescription || notes || 'Roadside assistance requested';
 
-  let mechanicId = req.body.mechanicId;
-  if (!mechanicId) {
-    const allMechanics = db.getAllMechanics();
-    const available = allMechanics.filter(m => {
-      const prof = db.getMechanicProfile(m.id);
-      return prof ? prof.isOnline : true;
-    });
-    mechanicId = available.length > 0 ? available[0].id : (allMechanics.length > 0 ? allMechanics[0].id : 'mech-3');
-  }
-
-  if (!customerId || resolvedLat === undefined || resolvedLng === undefined) {
-    return res.status(400).json({ success: false, message: 'Missing required booking information: customerId and valid coordinates are required.' });
-  }
-
-  const resolvedProblemType = resolvedProblem as BreakdownProblem;
-  const resolvedProblemTypes = Array.isArray(problemTypes) && problemTypes.length > 0 ? problemTypes : [resolvedProblemType];
-
-  let customer = db.getUser(customerId);
-  let mechanic = db.getUser(mechanicId);
-  let mechanicProfile = db.getMechanicProfile(mechanicId);
-  let vehicle = vehicleId ? db.getVehicle(vehicleId) : undefined;
-
-  // Defensive fallback for customer
+  const customer = db.getUser(customerId);
   if (!customer) {
-    customer = db.getAllUsers().find(u => u.role === 'customer') || {
-      id: customerId,
-      name: 'Customer',
-      phone: '+91 93914 65499',
-      email: 'customer@roadfix.com',
-      role: 'customer',
-      avatar: 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?auto=format&fit=crop&w=200&q=80',
-      address: resolvedAddress,
-      lat: resolvedLat,
-      lng: resolvedLng,
-      createdAt: new Date().toISOString(),
-      isBlocked: false
-    };
-    db.createUser(customer);
+    return res.status(404).json({ success: false, message: 'Customer account not found.' });
   }
 
-  // Defensive fallback for mechanic
-  if (!mechanic) {
-    const allMechanics = db.getAllMechanics();
-    const defaultMech = allMechanics.find(m => m.id === 'mech-3') || allMechanics[0];
-    if (defaultMech) {
-      mechanic = defaultMech;
-    } else {
-      mechanic = {
-        id: mechanicId || 'mech-3',
-        name: 'Santosh Shinde',
-        phone: '+91 98765 43210',
-        email: 'santosh@roadfix.com',
-        role: 'mechanic',
-        avatar: 'https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?auto=format&fit=crop&w=200&q=80',
-        address: 'Speedy Tyres & Battery Hub',
-        lat: resolvedLat + 0.015,
-        lng: resolvedLng + 0.012,
-        createdAt: new Date().toISOString(),
-        isBlocked: false
-      };
+  // Prevent duplicate active bookings for the same customer/vehicle
+  if (!allowDuplicate) {
+    const duplicate = db.findDuplicateActiveBooking(customerId, vehicleId);
+    if (duplicate) {
+      return res.status(409).json({
+        success: false,
+        code: 'DUPLICATE_BOOKING',
+        message: `You already have an active roadside booking (${duplicate.id}) in status '${duplicate.status}'. Please track or cancel it before creating another.`,
+        existingBookingId: duplicate.id
+      });
     }
   }
 
-  if (!mechanicProfile) {
-    mechanicProfile = db.getMechanicProfile(mechanic.id) || (mechanic as any).profile;
+  // Resolve vehicle
+  let vehicle = vehicleId ? db.getVehicle(vehicleId) : undefined;
+  if (vehicle && vehicle.customerId !== customerId && caller.role !== 'admin') {
+    return res.status(403).json({
+      success: false,
+      message: 'Forbidden: Selected vehicle does not belong to your account.'
+    });
   }
 
-  // Resolve vehicle: User's selected vehicle, or vehicleInfo from body, or user's registered vehicle
   if (!vehicle) {
     const userVehicles = db.getVehiclesByCustomer(customerId);
-    if (userVehicles.length > 0) {
+    if (userVehicles.length > 0 && !vehicleInfo) {
       vehicle = userVehicles[0];
     } else if (vehicleInfo && vehicleInfo.make && vehicleInfo.model) {
       vehicle = {
@@ -167,24 +259,84 @@ router.post('/', (req: Request, res: Response) => {
     }
   }
 
-  const bookingId = db.getNextBookingId();
+  // Smart Mechanic Allocation & Busy/Offline Validation
+  let mechanicId: string | undefined = req.body.mechanicId;
+  const requiredEquipment: string[] = Array.isArray(aiDiagnosis?.requiredEquipment)
+    ? aiDiagnosis.requiredEquipment
+    : ['Standard Roadside Repair Kit'];
 
-  const mechLat = mechanicProfile?.currentLat || resolvedLat;
-  const mechLng = mechanicProfile?.currentLng || resolvedLng;
-  const distance = calculateDistanceKm(
-    resolvedLat,
-    resolvedLng,
-    mechLat,
-    mechLng
-  );
+  if (mechanicId) {
+    const requestedMech = db.getUser(mechanicId);
+    const requestedProf = db.getMechanicProfile(mechanicId);
+    if (!requestedMech || !requestedProf || requestedMech.isBlocked) {
+      return res.status(404).json({ success: false, message: 'Selected mechanic was not found or is unavailable.' });
+    }
+    if (!requestedProf.isOnline) {
+      return res.status(409).json({
+        success: false,
+        code: 'MECHANIC_OFFLINE',
+        message: `Mechanic ${requestedMech.name} is currently offline. Please select an online mechanic.`
+      });
+    }
+    const busyJob = db.getActiveBookingForMechanic(mechanicId);
+    if (busyJob) {
+      return res.status(409).json({
+        success: false,
+        code: 'MECHANIC_BUSY',
+        message: `Mechanic ${requestedMech.name} is already assigned to another active breakdown (${busyJob.id}). Please select another available mechanic.`
+      });
+    }
+  } else {
+    const matchOutcome = await findMatchingMechanics({
+      customerLat: resolvedLat,
+      customerLng: resolvedLng,
+      vehicleType: vehicle.type,
+      problemType: resolvedProblem,
+      problemTypes: resolvedProblemTypes,
+      requiredEquipment
+    });
 
-  const etaMinutes = Math.max(5, Math.round((distance / 22) * 60) + 5);
+    if (matchOutcome.matches.length === 0) {
+      return res.status(409).json({
+        success: false,
+        code: 'NO_MECHANIC_AVAILABLE',
+        message: matchOutcome.fallbackReason || 'No suitable mechanic is currently available.',
+        suggestions: matchOutcome.suggestions,
+        counts: matchOutcome.counts
+      });
+    }
+    mechanicId = matchOutcome.matches[0].mechanicId;
+  }
 
-  const baseService = mechanicProfile?.baseServiceFee || 150;
-  const travelCharge = Math.round(distance * 25);
+  const mechanic = db.getUser(mechanicId)!;
+  const mechanicProfile = db.getMechanicProfile(mechanicId)!;
+
+  // Validate mechanic coordinates (never silently substitute customer coordinates!)
+  const mechCoordCheck = validateCoordinates(mechanicProfile.currentLat, mechanicProfile.currentLng);
+  if (!mechCoordCheck.valid) {
+    return res.status(422).json({
+      success: false,
+      message: 'Selected mechanic does not have valid GPS coordinates configured.'
+    });
+  }
+  const mechLat = mechCoordCheck.lat!;
+  const mechLng = mechCoordCheck.lng!;
+
+  const route = await calculateRouteAndEta(mechLat, mechLng, resolvedLat, resolvedLng);
+
+  const baseService = mechanicProfile.baseServiceFee || 150;
+  const travelCharge = Math.round(route.roadDistanceKm * 25);
   const labourEst = aiDiagnosis?.estimatedCost?.labour || 250;
   const partsEst = aiDiagnosis?.estimatedCost?.parts || 0;
   const total = baseService + travelCharge + labourEst + partsEst;
+
+  const { checklist, missingEquipment } = buildEquipmentChecklist(
+    requiredEquipment,
+    mechanicProfile.equipment
+  );
+
+  const bookingId = db.getNextBookingId();
+  const now = new Date().toISOString();
 
   const newBooking: Booking = {
     id: bookingId,
@@ -195,7 +347,7 @@ router.post('/', (req: Request, res: Response) => {
     mechanicName: mechanic.name,
     mechanicPhone: mechanic.phone,
     mechanicAvatar: mechanic.avatar,
-    vehicleId,
+    vehicleId: vehicle.id,
     vehicleInfo: {
       type: vehicle.type,
       make: vehicle.make,
@@ -203,7 +355,7 @@ router.post('/', (req: Request, res: Response) => {
       regNo: vehicle.regNo,
       fuelType: vehicle.fuelType
     },
-    problemType: resolvedProblemType,
+    problemType: resolvedProblem,
     problemTypes: resolvedProblemTypes,
     problemDescription: resolvedDescription,
     voiceNoteUrl,
@@ -211,24 +363,32 @@ router.post('/', (req: Request, res: Response) => {
     customerLat: resolvedLat,
     customerLng: resolvedLng,
     customerAddress: resolvedAddress,
+    locationAccuracyMeters: locationAccuracyMeters !== undefined ? Number(locationAccuracyMeters) : undefined,
+    locationSource: locationSource || 'gps',
+    locationUpdatedAt: locationUpdatedAt || now,
     mechanicLat: mechLat,
     mechanicLng: mechLng,
+    mechanicLocationUpdatedAt: mechanicProfile.lastLocationUpdatedAt,
+    mechanicGpsStatus: getGpsFreshnessStatus(mechanicProfile.lastLocationUpdatedAt),
     status: 'requested',
     timeline: [
       {
         status: 'requested',
-        timestamp: new Date().toISOString(),
-        note: `Breakdown request logged. Equipment checklist dispatched to ${mechanic.name}.`
+        timestamp: now,
+        note: `Breakdown request logged. Equipment checklist (${checklist.length} items) dispatched to ${mechanic.name}.`,
+        updatedBy: caller.id,
+        actorRole: caller.role
       }
     ],
     aiDiagnosis: aiDiagnosis || {
       id: `diag-${Date.now()}`,
-      problemType: resolvedProblemType,
-      problemTitle: `${(resolvedProblemType || 'breakdown').replace(/_/g, ' ').toUpperCase()}`,
+      problemType: resolvedProblem,
+      problemTypes: resolvedProblemTypes,
+      problemTitle: `${(resolvedProblem || 'breakdown').replace(/_/g, ' ').toUpperCase()}`,
       possibleCauses: ['Mechanical fatigue / electrical disruption'],
       severity: 'medium',
       recommendedService: 'Comprehensive On-Site Inspection',
-      requiredEquipment: ['Standard Roadside Repair Kit'],
+      requiredEquipment,
       estimatedCost: { baseService, travel: travelCharge, labour: labourEst, parts: partsEst, totalMin: total, totalMax: Math.round(total * 1.3) },
       estimatedTimeMinutes: 30,
       safeChecks: ['Ensure hazard warning lights are flashing.'],
@@ -245,75 +405,273 @@ router.post('/', (req: Request, res: Response) => {
       total,
       isFinal: false
     },
-    etaMinutes,
-    distanceKm: distance,
-    createdAt: new Date().toISOString()
+    etaMinutes: route.etaMinutes,
+    distanceKm: route.roadDistanceKm,
+    straightLineDistanceKm: route.straightLineDistanceKm,
+    roadDistanceKm: route.roadDistanceKm,
+    distanceSource: route.distanceSource,
+    etaSource: route.etaSource,
+    routeGeometry: route.routeGeometry,
+    equipmentChecklist: checklist,
+    equipmentConfirmed: false,
+    missingEquipment,
+    createdAt: now,
+    updatedAt: now
   };
 
   db.createBooking(newBooking);
 
-  res.status(201).json({ success: true, booking: newBooking });
+  res.status(201).json({
+    success: true,
+    booking: enrichBookingWithLiveTelemetry(newBooking),
+    routingWarning: route.routingError
+  });
 });
 
-// Update booking status (supports both PATCH and PUT)
-const handleStatusUpdate = (req: Request, res: Response) => {
+// Mechanic pre-dispatch equipment confirmation
+router.post('/:id/confirm-equipment', authenticateToken, (req: AuthenticatedRequest, res: Response) => {
   const { id } = req.params;
-  const { status, note, mechanicLat, mechanicLng } = req.body;
-
-  if (!status) {
-    return res.status(400).json({ success: false, message: 'Status is required' });
+  const caller = req.user!;
+  const booking = db.getBooking(id);
+  if (!booking) {
+    return res.status(404).json({ success: false, message: 'Booking not found' });
+  }
+  if (caller.role !== 'admin' && booking.mechanicId !== caller.id) {
+    return res.status(403).json({
+      success: false,
+      message: 'Forbidden: Only the assigned mechanic can confirm equipment.'
+    });
   }
 
-  const updated = db.updateBookingStatus(id, status as BookingStatus, note);
+  const { confirmedItems, acknowledgeMissing } = req.body;
+  if (!Array.isArray(confirmedItems)) {
+    return res.status(400).json({
+      success: false,
+      message: 'confirmedItems array is required.'
+    });
+  }
+
+  const now = new Date().toISOString();
+  const baseList: EquipmentChecklistItem[] =
+    booking.equipmentChecklist ||
+    (booking.aiDiagnosis?.requiredEquipment || []).map(name => ({
+      name,
+      confirmed: false,
+      availableInInventory: true
+    }));
+
+  const confirmedSet = new Set(confirmedItems.map((s: string) => s.toLowerCase()));
+  const updatedChecklist = baseList.map(item => {
+    const isChecked = confirmedSet.has(item.name.toLowerCase());
+    return {
+      ...item,
+      confirmed: isChecked,
+      confirmedAt: isChecked ? now : item.confirmedAt
+    };
+  });
+
+  const unconfirmed = updatedChecklist.filter(item => !item.confirmed).map(item => item.name);
+  if (unconfirmed.length > 0 && !acknowledgeMissing) {
+    return res.status(400).json({
+      success: false,
+      code: 'MISSING_EQUIPMENT_UNCONFIRMED',
+      message: `Equipment not confirmed: ${unconfirmed.join(', ')}. Confirm all required tools or acknowledge missing items before dispatch.`,
+      missingEquipment: unconfirmed
+    });
+  }
+
+  const updated = db.updateBooking(id, {
+    equipmentChecklist: updatedChecklist,
+    equipmentConfirmed: unconfirmed.length === 0 || Boolean(acknowledgeMissing),
+    equipmentConfirmedAt: now,
+    missingEquipment: unconfirmed
+  });
+
+  res.json({ success: true, booking: enrichBookingWithLiveTelemetry(updated!) });
+});
+
+// Update booking status (supports both PATCH and PUT with strict transition validation)
+const handleStatusUpdate = async (req: AuthenticatedRequest, res: Response) => {
+  const { id } = req.params;
+  const caller = req.user!;
+  const { status, note, mechanicLat, mechanicLng, equipmentConfirmed, confirmedEquipment } = req.body;
+
+  if (!status || !isValidBookingStatus(status)) {
+    return res.status(400).json({
+      success: false,
+      message: `Invalid booking status '${status}'.`
+    });
+  }
+
+  const booking = db.getBooking(id);
+  if (!booking) {
+    return res.status(404).json({ success: false, message: 'Booking not found' });
+  }
+
+  if (!canAccessBooking(caller, booking)) {
+    return res.status(403).json({
+      success: false,
+      message: 'Forbidden: You are not authorized to update this booking.'
+    });
+  }
+
+  // Customers may only cancel their own active booking
+  if (caller.role === 'customer' && status !== 'cancelled') {
+    return res.status(403).json({
+      success: false,
+      message: 'Forbidden: Customers can only cancel a booking; repair milestones must be updated by the assigned mechanic.'
+    });
+  }
+
+  if (!isValidStatusTransition(booking.status, status as BookingStatus)) {
+    return res.status(400).json({
+      success: false,
+      code: 'INVALID_STATUS_TRANSITION',
+      message: `Invalid status transition from '${booking.status}' to '${status}'.`
+    });
+  }
+
+  // Prevent conflicting assignment when mechanic accepts a booking
+  if (status === 'accepted') {
+    const conflicting = db.getActiveBookingForMechanic(booking.mechanicId, id);
+    if (conflicting) {
+      return res.status(409).json({
+        success: false,
+        code: 'CONFLICTING_ASSIGNMENT',
+        message: `Cannot accept booking ${id}: mechanic already has active booking ${conflicting.id}.`
+      });
+    }
+  }
+
+  // Handle optional equipment confirmation payload before dispatch
+  if ((status === 'en_route' || status === 'travelling') && equipmentConfirmed === false) {
+    return res.status(400).json({
+      success: false,
+      code: 'EQUIPMENT_NOT_CONFIRMED',
+      message: 'Please confirm required equipment checklist before dispatching.'
+    });
+  }
+
+  if (Array.isArray(confirmedEquipment)) {
+    const now = new Date().toISOString();
+    const confirmedSet = new Set(confirmedEquipment.map((s: string) => s.toLowerCase()));
+    const updatedChecklist = (booking.equipmentChecklist || []).map(item => ({
+      ...item,
+      confirmed: confirmedSet.has(item.name.toLowerCase()),
+      confirmedAt: confirmedSet.has(item.name.toLowerCase()) ? now : item.confirmedAt
+    }));
+    db.updateBooking(id, {
+      equipmentChecklist: updatedChecklist,
+      equipmentConfirmed: true,
+      equipmentConfirmedAt: now
+    });
+  }
+
+  // Validate mechanic coordinates if supplied
+  let validMechCoords: { lat: number; lng: number } | null = null;
+  if (mechanicLat !== undefined || mechanicLng !== undefined) {
+    const check = validateCoordinates(mechanicLat, mechanicLng);
+    if (!check.valid) {
+      return res.status(400).json({
+        success: false,
+        message: check.error || 'Invalid mechanic coordinates.'
+      });
+    }
+    validMechCoords = { lat: check.lat!, lng: check.lng! };
+  }
+
+  let updated: Booking | undefined;
+  try {
+    updated = db.updateBookingStatus(id, status as BookingStatus, note, {
+      id: caller.id,
+      role: caller.role
+    });
+  } catch (err: any) {
+    return res.status(400).json({ success: false, message: err.message });
+  }
+
   if (!updated) {
     return res.status(404).json({ success: false, message: 'Booking not found' });
   }
 
-  if (mechanicLat !== undefined && mechanicLng !== undefined) {
-    updated.mechanicLat = Number(mechanicLat);
-    updated.mechanicLng = Number(mechanicLng);
-    db.updateBooking(id, {
-      mechanicLat: Number(mechanicLat),
-      mechanicLng: Number(mechanicLng)
+  if (validMechCoords) {
+    const now = new Date().toISOString();
+    const route = await calculateRouteAndEta(
+      validMechCoords.lat,
+      validMechCoords.lng,
+      updated.customerLat,
+      updated.customerLng,
+      ['en_route', 'travelling', 'arrived'].includes(status) ? 0 : 2
+    );
+    updated = db.updateBooking(id, {
+      mechanicLat: validMechCoords.lat,
+      mechanicLng: validMechCoords.lng,
+      mechanicLocationUpdatedAt: now,
+      mechanicGpsStatus: 'live',
+      straightLineDistanceKm: route.straightLineDistanceKm,
+      roadDistanceKm: route.roadDistanceKm,
+      distanceKm: route.roadDistanceKm,
+      etaMinutes: status === 'arrived' ? 0 : route.etaMinutes,
+      distanceSource: route.distanceSource,
+      etaSource: route.etaSource,
+      routeGeometry: route.routeGeometry
+    }) || updated;
+    db.updateMechanicProfile(updated.mechanicId, {
+      currentLat: validMechCoords.lat,
+      currentLng: validMechCoords.lng,
+      lastLocationUpdatedAt: now,
+      gpsStatus: 'live'
     });
   }
 
-  res.json({ success: true, booking: updated });
+  res.json({ success: true, booking: enrichBookingWithLiveTelemetry(updated) });
 };
 
-router.patch('/:id/status', handleStatusUpdate);
-router.put('/:id/status', handleStatusUpdate);
+router.patch('/:id/status', authenticateToken, handleStatusUpdate);
+router.put('/:id/status', authenticateToken, handleStatusUpdate);
 
-// Add spare part to booking
-router.post('/:id/spare-parts', (req: Request, res: Response) => {
+// Add spare part to booking (assigned mechanic or admin)
+router.post('/:id/spare-parts', authenticateToken, (req: AuthenticatedRequest, res: Response) => {
   const { id } = req.params;
-  const { name, quantity, price } = req.body;
+  const caller = req.user!;
+  const booking = db.getBooking(id);
+  if (!booking) {
+    return res.status(404).json({ success: false, message: 'Booking not found' });
+  }
+  if (caller.role !== 'admin' && booking.mechanicId !== caller.id) {
+    return res.status(403).json({ success: false, message: 'Forbidden: Only assigned mechanic can add spare parts.' });
+  }
 
-  if (!name || !price) {
-    return res.status(400).json({ success: false, message: 'Part name and price are required' });
+  const { name, quantity, price } = req.body;
+  if (!name || price === undefined || Number(price) <= 0) {
+    return res.status(400).json({ success: false, message: 'Valid part name and positive price are required' });
   }
 
   const part: SparePart = {
     name,
-    quantity: Number(quantity) || 1,
+    quantity: Math.max(1, Number(quantity) || 1),
     price: Number(price)
   };
 
   const updated = db.addSparePartToBooking(id, part);
-  if (!updated) {
-    return res.status(404).json({ success: false, message: 'Booking not found' });
-  }
-
-  res.json({ success: true, booking: updated });
+  res.json({ success: true, booking: enrichBookingWithLiveTelemetry(updated!) });
 });
 
-// Request additional charge (requires customer approval)
-router.post('/:id/additional-charge', (req: Request, res: Response) => {
+// Request additional charge (assigned mechanic or admin)
+router.post('/:id/additional-charge', authenticateToken, (req: AuthenticatedRequest, res: Response) => {
   const { id } = req.params;
-  const { description, amount } = req.body;
+  const caller = req.user!;
+  const booking = db.getBooking(id);
+  if (!booking) {
+    return res.status(404).json({ success: false, message: 'Booking not found' });
+  }
+  if (caller.role !== 'admin' && booking.mechanicId !== caller.id) {
+    return res.status(403).json({ success: false, message: 'Forbidden: Only assigned mechanic can request additional charges.' });
+  }
 
-  if (!description || !amount) {
-    return res.status(400).json({ success: false, message: 'Description and amount are required' });
+  const { description, amount } = req.body;
+  if (!description || amount === undefined || Number(amount) <= 0) {
+    return res.status(400).json({ success: false, message: 'Description and positive amount are required' });
   }
 
   const charge: AdditionalCharge = {
@@ -325,33 +683,46 @@ router.post('/:id/additional-charge', (req: Request, res: Response) => {
   };
 
   const updated = db.addAdditionalChargeToBooking(id, charge);
-  if (!updated) {
-    return res.status(404).json({ success: false, message: 'Booking not found' });
-  }
-
-  res.json({ success: true, booking: updated, charge });
+  res.json({ success: true, booking: enrichBookingWithLiveTelemetry(updated!), charge });
 });
 
 // Customer approves or rejects additional charge
-router.post('/:id/approve-charge', (req: Request, res: Response) => {
+router.post('/:id/approve-charge', authenticateToken, (req: AuthenticatedRequest, res: Response) => {
   const { id } = req.params;
-  const { chargeId, approved } = req.body;
+  const caller = req.user!;
+  const booking = db.getBooking(id);
+  if (!booking) {
+    return res.status(404).json({ success: false, message: 'Booking not found' });
+  }
+  if (caller.role !== 'admin' && booking.customerId !== caller.id) {
+    return res.status(403).json({ success: false, message: 'Forbidden: Only the booking customer can approve charges.' });
+  }
 
+  const { chargeId, approved } = req.body;
   if (!chargeId || typeof approved !== 'boolean') {
     return res.status(400).json({ success: false, message: 'chargeId and approved boolean are required' });
   }
 
   const updated = db.approveAdditionalCharge(id, chargeId, approved);
   if (!updated) {
-    return res.status(404).json({ success: false, message: 'Booking or charge not found' });
+    return res.status(404).json({ success: false, message: 'Charge not found' });
   }
 
-  res.json({ success: true, booking: updated });
+  res.json({ success: true, booking: enrichBookingWithLiveTelemetry(updated) });
 });
 
-// Update pricing and notes
-router.patch('/:id/pricing', (req: Request, res: Response) => {
+// Update pricing and notes (assigned mechanic or admin)
+router.patch('/:id/pricing', authenticateToken, (req: AuthenticatedRequest, res: Response) => {
   const { id } = req.params;
+  const caller = req.user!;
+  const booking = db.getBooking(id);
+  if (!booking) {
+    return res.status(404).json({ success: false, message: 'Booking not found' });
+  }
+  if (caller.role !== 'admin' && booking.mechanicId !== caller.id) {
+    return res.status(403).json({ success: false, message: 'Forbidden: Only assigned mechanic can update pricing and notes.' });
+  }
+
   const { baseService, travelCharge, labour, parts, workPerformed, mechanicDiagnosisNotes, isFinal } = req.body;
 
   const pricingUpdates: any = {};
@@ -362,11 +733,7 @@ router.patch('/:id/pricing', (req: Request, res: Response) => {
   if (isFinal !== undefined) pricingUpdates.isFinal = Boolean(isFinal);
 
   const updated = db.updateBookingPricing(id, pricingUpdates, workPerformed, mechanicDiagnosisNotes);
-  if (!updated) {
-    return res.status(404).json({ success: false, message: 'Booking not found' });
-  }
-
-  res.json({ success: true, booking: updated });
+  res.json({ success: true, booking: enrichBookingWithLiveTelemetry(updated!) });
 });
 
 export default router;

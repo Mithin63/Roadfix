@@ -15,28 +15,42 @@ import paymentRoutes from './routes/payments';
 import maintenanceRoutes from './routes/maintenance';
 import sosRoutes from './routes/sos';
 import { db } from './services/db';
-import { isDatabaseConnected, connectMongoDB } from './config/database';
+import { isDatabaseConnected, connectMongoDB, getDatabaseStatus } from './config/database';
+import { generateToken } from './middleware/auth';
+import { calculateRouteAndEta, getGpsFreshnessStatus } from './services/routingService';
 
 async function runTests() {
   console.log('====================================================');
-  console.log('🧪 Starting RoadFix Full-Stack Backend Integration Tests');
+  console.log('🧪 Starting RoadFix Full-Stack & Research-Audit Tests');
   console.log('====================================================\n');
 
-  // 1. Database Connection check
-  console.log('▶ [TEST 1] Testing Database Connection...');
+  // Snapshot mechanic online states so tests leave fleet clean
+  const originalOnlineMap = new Map<string, boolean>();
+  for (const m of db.getAllMechanics()) {
+    originalOnlineMap.set(m.id, m.profile.isOnline);
+  }
+
+  // 1. Database Connection check (handles disconnected / failed DB gracefully)
+  console.log('▶ [TEST 1] Testing Database Connection & Failure Reporting...');
   await connectMongoDB();
   const dbConnected = isDatabaseConnected();
-  console.log(`  Database status: ${dbConnected ? '✅ MongoDB Atlas Connected' : 'ℹ️ Running in Persistent DB Store Mode (Fallback to file storage when Atlas is unreachable)'}`);
+  const dbStatus = getDatabaseStatus();
+  console.log(`  Database status: ${dbConnected ? '✅ MongoDB Connected' : '⚠️ Disconnected (Temporary Local Fallback)'}`);
 
-  // Create test express app
+  // Create test express app matching production routes
   const app = express();
   app.use(cors());
   app.use(express.json());
 
-  app.get('/api/health', (req, res) => {
+  app.get('/api/health', (_req, res) => {
+    const st = getDatabaseStatus();
     res.json({
       status: 'ok',
-      database: isDatabaseConnected() ? 'MongoDB Atlas Connected & Persistent' : 'Offline Fallback Active',
+      database: st.mongoConnected ? 'MongoDB Connected & Persistent' : 'Temporary Local JSON Fallback (MongoDB Disconnected)',
+      mongoConnected: st.mongoConnected,
+      persistenceMode: st.persistenceMode,
+      isPermanent: st.isPermanent,
+      warning: st.warning,
       uptime: process.uptime()
     });
   });
@@ -53,9 +67,35 @@ async function runTests() {
   app.use('/api/maintenance', maintenanceRoutes);
   app.use('/api/sos', sosRoutes);
 
+  // Mock OSRM routing server for accurate road routing vs outage fallback tests
+  const mockOsrmApp = express();
+  mockOsrmApp.get('/route/v1/driving/*', (_req, res) => {
+    res.json({
+      code: 'Ok',
+      routes: [
+        {
+          distance: 4800, // 4.8 km road distance
+          duration: 720,  // 12 min travel duration
+          geometry: {
+            type: 'LineString',
+            coordinates: [
+              [72.8350, 19.0570],
+              [72.8420, 19.0620],
+              [72.8510, 19.0680]
+            ]
+          }
+        }
+      ]
+    });
+  });
+
   const server = http.createServer(app);
+  const mockOsrmServer = http.createServer(mockOsrmApp);
   await new Promise<void>((resolve) => server.listen(5099, resolve));
+  await new Promise<void>((resolve) => mockOsrmServer.listen(5101, resolve));
+
   const baseUrl = 'http://127.0.0.1:5099';
+  const mockOsrmUrl = 'http://127.0.0.1:5101/route/v1/driving';
   console.log(`  Test server listening on ${baseUrl}\n`);
 
   let passed = 0;
@@ -72,16 +112,22 @@ async function runTests() {
   }
 
   try {
-    // 2. Health Endpoint
-    console.log('▶ [TEST 2] Testing /api/health Endpoint...');
+    // 2. Health Endpoint & DB Failure Truthfulness
+    console.log('▶ [TEST 2] Testing /api/health & DB Failure Reporting...');
     const healthRes = await fetch(`${baseUrl}/api/health`);
-    const healthData = await healthRes.json();
+    const healthData: any = await healthRes.json();
     assert(healthRes.status === 200 && healthData.status === 'ok', 'Health check returns status: ok');
-    console.log(`  Health response: ${JSON.stringify(healthData)}`);
+    if (!dbConnected) {
+      assert(healthData.persistenceMode === 'temporary_local_fallback' && healthData.isPermanent === false, 'Health truthfully reports temporary fallback when MongoDB is disconnected');
+      assert(Boolean(healthData.warning) && !JSON.stringify(healthData).includes('@'), 'Health exposes clear warning without leaking DB credentials');
+    } else {
+      assert(healthData.persistenceMode === 'mongodb' && healthData.isPermanent === true, 'Health confirms MongoDB persistence');
+    }
 
-    // 3. User Registration & Password Hashing
-    console.log('\n▶ [TEST 3] Testing User Registration & Password Hashing (Task 3)...');
-    const regEmail = `testdriver_${Date.now()}@example.com`;
+    // 3. User Registration, Password Hashing & Security
+    console.log('\n▶ [TEST 3] Testing Registration, Hashing & Duplicate Email Protection...');
+    const ts = Date.now();
+    const regEmail = `testdriver_${ts}@example.com`;
     const regPassword = 'SuperSecurePassword@2026';
     const regRes = await fetch(`${baseUrl}/api/auth/register`, {
       method: 'POST',
@@ -91,65 +137,112 @@ async function runTests() {
         email: regEmail,
         phone: '+91 98765 43210',
         password: regPassword,
+        role: 'customer',
+        lat: 19.0596,
+        lng: 72.8295
+      })
+    });
+    const regData: any = await regRes.json();
+    assert(regRes.status === 201, 'Registration returns 201 Created');
+    assert(!!regData.token, 'Registration returns JWT token');
+    assert(regData.user.password === undefined, 'Registration does NOT expose password in response');
+
+    // Duplicate registration attempt must NOT overwrite existing password
+    const dupRegRes = await fetch(`${baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Attacker',
+        email: regEmail,
+        phone: '+91 99999 00000',
+        password: 'HijackedPassword',
         role: 'customer'
       })
     });
-    const regData = await regRes.json();
-    assert(regRes.status === 201, 'Registration returns 201 Created');
-    assert(!!regData.token, 'Registration returns JWT token');
-    assert(regData.user.email === regEmail, 'Registration returns correct user email');
-    assert(regData.user.password === undefined, 'Registration does NOT expose password in response');
+    assert(dupRegRes.status === 409, 'Duplicate registration returns 409 Conflict (no account takeover)');
 
-    // Verify password is encrypted in database
     const storedUser = db.getUserByEmail(regEmail);
-    assert(!!storedUser, 'User stored in database');
-    assert(storedUser?.password !== regPassword, 'Password is NOT plaintext in database');
-    assert(!!storedUser?.password && storedUser.password.startsWith('$2'), 'Password is hashed with bcrypt ($2a/$2b)');
-    assert(!!storedUser?.password && bcrypt.compareSync(regPassword, storedUser.password), 'Bcrypt successfully verifies the password');
+    assert(!!storedUser && storedUser.password !== regPassword && storedUser.password!.startsWith('$2'), 'Password hashed with bcrypt in DB');
+    assert(bcrypt.compareSync(regPassword, storedUser!.password!), 'Bcrypt verifies original password');
 
-    // 4. User Login & JWT Auth
-    console.log('\n▶ [TEST 4] Testing User Login & JWT Authentication (Task 3)...');
+    // Second customer for unauthorized cross-customer tests
+    const cust2Email = `otherdriver_${ts}@example.com`;
+    const cust2Res = await fetch(`${baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Other Driver',
+        email: cust2Email,
+        phone: '+91 91111 22222',
+        password: 'OtherPassword@123',
+        role: 'customer'
+      })
+    });
+    const cust2Data: any = await cust2Res.json();
+    const cust2Token = cust2Data.token;
+
+    // 4. Login, JWT Auth, Reset-Password Guard & Spoofed Header Rejection
+    console.log('\n▶ [TEST 4] Testing Login, Reset-Password Verification & Auth Bypass Rejection...');
     const loginRes = await fetch(`${baseUrl}/api/auth/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        email: regEmail,
-        password: regPassword
-      })
+      body: JSON.stringify({ email: regEmail, password: regPassword })
     });
-    const loginData = await loginRes.json();
-    assert(loginRes.status === 200, 'Login returns 200 OK');
-    assert(!!loginData.token, 'Login returns JWT token');
+    const loginData: any = await loginRes.json();
+    assert(loginRes.status === 200 && !!loginData.token, 'Login returns 200 OK with JWT');
     const authToken = loginData.token;
 
-    // Test wrong password
     const badLoginRes = await fetch(`${baseUrl}/api/auth/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        email: regEmail,
-        password: 'WrongPassword!'
-      })
+      body: JSON.stringify({ email: regEmail, password: 'WrongPassword!' })
     });
-    assert(badLoginRes.status === 401, 'Login with invalid password returns 401 Unauthorized');
+    assert(badLoginRes.status === 401, 'Invalid password returns 401');
 
-    // Test Protected Route /api/auth/me
-    const meRes = await fetch(`${baseUrl}/api/auth/me`, {
-      headers: { Authorization: `Bearer ${authToken}` }
+    // Spoofed x-user-id without valid JWT must be rejected
+    const spoofRes = await fetch(`${baseUrl}/api/auth/me`, {
+      headers: { 'x-user-id': 'admin-1' }
     });
-    const meData = await meRes.json();
-    assert(meRes.status === 200 && meData.user.id === storedUser!.id, 'Protected /api/auth/me authenticates with JWT');
+    assert(spoofRes.status === 401, 'Spoofed x-user-id header without JWT is rejected (401)');
 
-    // 5. Vehicle Registration & Editing (Task 4)
-    console.log('\n▶ [TEST 5] Testing Vehicle Creation & Editing (Task 4)...');
+    // Reset password without matching phone must fail
+    const badResetRes = await fetch(`${baseUrl}/api/auth/reset-password`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: regEmail, phone: '0000', newPassword: 'NewPass123' })
+    });
+    assert(badResetRes.status === 403, 'Password reset without matching phone rejected (403)');
+
+    // 5. GPS Disabled & Invalid Coordinates Validation
+    console.log('\n▶ [TEST 5] Testing GPS Disabled & Invalid Coordinate Validation...');
+    const missingGpsRes = await fetch(`${baseUrl}/api/bookings`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
+      body: JSON.stringify({ serviceType: 'flat_tyre', customerAddress: 'Somewhere' })
+    });
+    assert(missingGpsRes.status === 400, 'Booking with missing GPS coordinates (GPS disabled) rejected (400)');
+
+    const badCoordsCases = [
+      { lat: 0, lng: 0 },
+      { lat: 95, lng: 72.8 },
+      { lat: 19.05, lng: 200 },
+      { lat: 'not-a-number', lng: 72.8 }
+    ];
+    for (const c of badCoordsCases) {
+      const badRes = await fetch(`${baseUrl}/api/mechanics/match`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
+        body: JSON.stringify({ customerLat: c.lat, customerLng: c.lng, vehicleType: 'car', problemType: 'flat_tyre', requiredEquipment: [] })
+      });
+      assert(badRes.status === 400, `Invalid coordinates (${c.lat}, ${c.lng}) rejected with 400`);
+    }
+
+    // 6. Vehicle Creation, Editing & Ownership
+    console.log('\n▶ [TEST 6] Testing Vehicle Creation, Editing & Ownership...');
     const newVehicleRes = await fetch(`${baseUrl}/api/vehicles`, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${authToken}`
-      },
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
       body: JSON.stringify({
-        customerId: storedUser!.id,
         make: 'Honda',
         model: 'City ZX',
         year: 2024,
@@ -159,149 +252,303 @@ async function runTests() {
         color: 'Radiant Red'
       })
     });
-    const newVehicleData = await newVehicleRes.json();
-    assert(newVehicleRes.status === 201, 'Vehicle created with 201 Created');
-    assert(newVehicleData.vehicle.make === 'Honda' && newVehicleData.vehicle.model === 'City ZX', 'Vehicle make & model match user input (no forced BMW/Hyundai)');
+    const newVehicleData: any = await newVehicleRes.json();
+    assert(newVehicleRes.status === 201 && newVehicleData.vehicle.make === 'Honda', 'Vehicle created cleanly');
     const createdVehicleId = newVehicleData.vehicle.id;
 
-    // Test Vehicle Edit PUT /api/vehicles/:id
-    const editVehicleRes = await fetch(`${baseUrl}/api/vehicles/${createdVehicleId}`, {
+    const unauthVehEdit = await fetch(`${baseUrl}/api/vehicles/${createdVehicleId}`, {
       method: 'PUT',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${authToken}`
-      },
-      body: JSON.stringify({
-        color: 'Meteoroid Grey Metallic',
-        odometerKm: 12500
-      })
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cust2Token}` },
+      body: JSON.stringify({ color: 'Stolen' })
     });
-    const editVehicleData = await editVehicleRes.json();
-    assert(editVehicleRes.status === 200, 'Vehicle update returns 200 OK');
-    assert(editVehicleData.vehicle.color === 'Meteoroid Grey Metallic', 'Vehicle fields updated correctly');
+    assert(unauthVehEdit.status === 403, 'Cross-customer vehicle edit rejected with 403 Forbidden');
 
-    // 6. Booking System & Complete Workflow (Task 5)
-    console.log('\n▶ [TEST 6] Testing Booking Creation & Workflow (Task 5)...');
-    const bookingRes = await fetch(`${baseUrl}/api/bookings`, {
+    // 7. Smart K-NN Mechanic Matching, Missing Equipment & No-Mechanic Fallback
+    console.log('\n▶ [TEST 7] Testing K-NN Matching, Missing Equipment & No-Mechanic Fallback...');
+    const matchRes = await fetch(`${baseUrl}/api/mechanics/match`, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${authToken}`
-      },
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
       body: JSON.stringify({
-        customerId: storedUser!.id,
-        serviceType: 'flat_tire',
-        pickupLocation: {
-          latitude: 12.9716,
-          longitude: 77.5946,
-          address: 'MG Road, Bangalore, Karnataka'
-        },
-        vehicleInfo: {
-          make: 'Honda',
-          model: 'City ZX',
-          year: 2024,
-          licensePlate: 'KA-01-MJ-9999',
-          color: 'Meteoroid Grey Metallic'
-        },
-        notes: 'Punctured rear left tire near Trinity circle.'
+        customerLat: 19.0596,
+        customerLng: 72.8295,
+        vehicleType: 'car',
+        problemType: 'flat_tyre',
+        requiredEquipment: ['Hydraulic Jack', 'Air Compressor', 'NonExistent Quantum Wrench']
       })
     });
-    const bookingData = await bookingRes.json();
-    assert(bookingRes.status === 201, 'Booking created with 201 Created');
-    assert(bookingData.booking.id.startsWith('RR-2026-'), `Booking ID has unique prefix: ${bookingData.booking.id}`);
-    assert(bookingData.booking.status === 'requested', 'Initial booking status is "requested"');
-    assert(bookingData.booking.vehicleInfo.model === 'City ZX', 'Booking preserves user vehicle info');
-    const bookingId = bookingData.booking.id;
-    const mechanicId = bookingData.booking.mechanicId;
+    const matchData: any = await matchRes.json();
+    assert(matchRes.status === 200 && Array.isArray(matchData.matches) && matchData.matches.length > 0, 'K-NN matcher returns ranked mechanics');
+    const topMatch = matchData.matches[0];
+    assert(Array.isArray(topMatch.missingEquipment) && topMatch.missingEquipment.includes('NonExistent Quantum Wrench'), 'Matcher flags missing equipment accurately');
+    assert(topMatch.straightLineDistanceKm !== undefined && topMatch.roadDistanceKm !== undefined, 'Matcher distinguishes straight-line and road distance');
 
-    // Test Status Workflow: requested -> accepted -> travelling -> arrived -> repair_in_progress -> repair_completed
-    const statusProgression = [
-      { status: 'accepted', notes: 'Mechanic accepted the job' },
-      { status: 'travelling', notes: 'En route with genuine GPS coordinates', mechanicLat: 12.9720, mechanicLng: 77.5950 },
-      { status: 'arrived', notes: 'Mechanic arrived at location', mechanicLat: 12.9716, mechanicLng: 77.5946 },
-      { status: 'repair_in_progress', notes: 'Replacing damaged tire' },
-      { status: 'repair_completed', notes: 'Tire successfully replaced and inflated' }
-    ];
+    // Password hashes must NEVER appear on /api/mechanics
+    const listMechRes = await fetch(`${baseUrl}/api/mechanics`, {
+      headers: { Authorization: `Bearer ${authToken}` }
+    });
+    const listMechData: any = await listMechRes.json();
+    assert(listMechData.mechanics.every((m: any) => m.password === undefined), 'GET /api/mechanics strips all password hashes');
 
-    for (const step of statusProgression) {
-      const stepRes = await fetch(`${baseUrl}/api/bookings/${bookingId}/status`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(step)
-      });
-      const stepData = await stepRes.json();
-      assert(stepRes.status === 200 && stepData.booking.status === step.status, `Booking transitioned to ${step.status}`);
-      if (step.mechanicLat) {
-        assert(stepData.booking.mechanicLat === step.mechanicLat, `Booking mechanic coordinates updated to (${step.mechanicLat}, ${step.mechanicLng})`);
-      }
+    // Simulate all mechanics offline -> No mechanic available fallback
+    for (const m of db.getAllMechanics()) {
+      db.updateMechanicProfile(m.id, { isOnline: false });
+    }
+    const noMechRes = await fetch(`${baseUrl}/api/mechanics/match`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
+      body: JSON.stringify({
+        customerLat: 19.0596,
+        customerLng: 72.8295,
+        vehicleType: 'car',
+        problemType: 'flat_tyre',
+        requiredEquipment: ['Hydraulic Jack']
+      })
+    });
+    const noMechData: any = await noMechRes.json();
+    assert(noMechRes.status === 200 && noMechData.matches.length === 0 && noMechData.fallbackApplied === true, 'No-mechanic-available returns structured fallback guidance');
+
+    const noMechBookingRes = await fetch(`${baseUrl}/api/bookings`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
+      body: JSON.stringify({
+        vehicleId: createdVehicleId,
+        serviceType: 'flat_tyre',
+        pickupLocation: { latitude: 19.0596, longitude: 72.8295, address: 'Bandra West, Mumbai' }
+      })
+    });
+    assert(noMechBookingRes.status === 409, 'Auto-allocation booking fails cleanly with 409 when no mechanic is available');
+
+    // Restore online states
+    for (const [mId, wasOnline] of originalOnlineMap.entries()) {
+      db.updateMechanicProfile(mId, { isOnline: wasOnline });
     }
 
-    // 7. Mechanic GPS Live Synchronization (Task 6)
-    console.log('\n▶ [TEST 7] Testing Mechanic Live GPS Updates (Task 6)...');
-    const liveLat = 12.9735;
-    const liveLng = 77.5960;
-    const gpsRes = await fetch(`${baseUrl}/api/mechanics/${mechanicId}/status`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        isOnline: true,
-        lat: liveLat,
-        lng: liveLng
-      })
-    });
-    const gpsData = await gpsRes.json();
-    assert(gpsRes.status === 200, 'Mechanic status & GPS updated successfully');
-    assert(gpsData.profile?.currentLat === liveLat, 'Mechanic profile coordinates updated');
-
-    // 8. Payment & Invoice Generation (Task 7)
-    console.log('\n▶ [TEST 8] Testing Payment & Invoice Generation (Task 7)...');
-    const paymentRes = await fetch(`${baseUrl}/api/payments/process`, {
+    // 8. Booking Creation, Duplicate Guard, Busy Mechanic & Conflicting Assignment
+    console.log('\n▶ [TEST 8] Testing Booking Creation, Duplicate Guard & Busy Mechanic Prevention...');
+    const bookingRes = await fetch(`${baseUrl}/api/bookings`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
       body: JSON.stringify({
-        bookingId: bookingId,
-        customerId: storedUser!.id,
-        amount: 850,
-        method: 'upi',
-        upiId: 'testdriver@okaxis'
+        vehicleId: createdVehicleId,
+        serviceType: 'flat_tyre',
+        pickupLocation: { latitude: 19.0596, longitude: 72.8295, address: 'Hill Road, Bandra West, Mumbai' },
+        aiDiagnosis: {
+          id: 'diag-test',
+          problemType: 'flat_tyre',
+          problemTitle: 'Flat Tyre on Honda City',
+          possibleCauses: ['Puncture'],
+          severity: 'medium',
+          recommendedService: 'Puncture Repair',
+          requiredEquipment: ['Hydraulic Jack', 'Air Compressor'],
+          estimatedCost: { baseService: 120, travel: 50, labour: 180, parts: 0, totalMin: 350, totalMax: 450 },
+          estimatedTimeMinutes: 25,
+          safeChecks: ['Hazard lights on'],
+          disclaimer: 'Test'
+        },
+        notes: 'Punctured rear left tire.'
       })
     });
-    const paymentData = await paymentRes.json();
-    assert(paymentRes.status === 200 && paymentData.success, 'Payment processed with 200 OK');
-    assert(paymentData.payment.status === 'success', 'Payment marked as success');
+    const bookingData: any = await bookingRes.json();
+    assert(bookingRes.status === 201 && bookingData.booking.status === 'requested', 'Booking created with status "requested"');
+    const bookingId = bookingData.booking.id;
+    const assignedMechId = bookingData.booking.mechanicId;
+    const mechUser = db.getUser(assignedMechId)!;
+    const mechToken = generateToken({ id: mechUser.id, email: mechUser.email, role: mechUser.role });
 
-    // Verify invoice
-    const invoiceRes = await fetch(`${baseUrl}/api/payments/invoice/${bookingId}`);
-    const invoiceData = await invoiceRes.json();
-    assert(invoiceRes.status === 200 && invoiceData.success, 'Invoice fetched successfully');
-    assert(invoiceData.invoice.bookingId === bookingId, 'Invoice matches booking reference');
-    assert((invoiceData.invoice.total > 0 || invoiceData.invoice.totalAmount > 0), 'Invoice contains valid total amount');
+    // Duplicate booking request for same customer & vehicle
+    const dupBookingRes = await fetch(`${baseUrl}/api/bookings`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
+      body: JSON.stringify({
+        vehicleId: createdVehicleId,
+        serviceType: 'flat_tyre',
+        pickupLocation: { latitude: 19.0596, longitude: 72.8295, address: 'Hill Road, Bandra West, Mumbai' }
+      })
+    });
+    assert(dupBookingRes.status === 409, 'Duplicate active booking request rejected with 409');
 
-    // 9. Admin Stats Verification (Task 7)
-    console.log('\n▶ [TEST 9] Testing Admin Statistics Computation (Task 7)...');
-    const adminRes = await fetch(`${baseUrl}/api/admin/stats`);
-    const adminData = await adminRes.json();
-    assert(adminRes.status === 200, 'Admin stats return 200 OK');
-    assert(adminData.stats.totalUsers >= 1, 'Admin stats reflect registered customers');
-    assert(adminData.stats.totalBookings >= 1, 'Admin stats reflect created bookings');
-    assert(Array.isArray(adminData.stats.dailyBookings), 'Daily bookings breakdown is computed from real records');
+    // Mechanic accepts booking -> now BUSY
+    const acceptRes = await fetch(`${baseUrl}/api/bookings/${bookingId}/status`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${mechToken}` },
+      body: JSON.stringify({ status: 'accepted', note: 'Mechanic accepted' })
+    });
+    assert(acceptRes.status === 200 && (await acceptRes.json() as any).booking.status === 'accepted', 'Mechanic accepted booking');
 
-    // 10. Booking Counter & ID Collision Safety (Task 5)
-    console.log('\n▶ [TEST 10] Testing Next Booking ID Generation...');
-    const nextId1 = db.getNextBookingId();
-    const nextId2 = db.getNextBookingId();
-    assert(nextId1 !== nextId2, `Sequential booking IDs generated: ${nextId1} and ${nextId2}`);
-    assert(nextId1.startsWith('RR-2026-') && nextId2.startsWith('RR-2026-'), 'Booking IDs use consistent RR-2026 format');
+    // Second customer tries to book the busy mechanic explicitly -> 409 MECHANIC_BUSY
+    const busyBookRes = await fetch(`${baseUrl}/api/bookings`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cust2Token}` },
+      body: JSON.stringify({
+        mechanicId: assignedMechId,
+        serviceType: 'battery_dead',
+        pickupLocation: { latitude: 19.0600, longitude: 72.8300, address: 'Bandra Reclamation, Mumbai' }
+      })
+    });
+    assert(busyBookRes.status === 409, 'Booking an already busy mechanic is rejected with 409 MECHANIC_BUSY');
+
+    // 9. Unauthorized Booking Access & RBAC Checks
+    console.log('\n▶ [TEST 9] Testing Unauthorized Booking Access & RBAC...');
+    const noAuthGet = await fetch(`${baseUrl}/api/bookings/${bookingId}`);
+    assert(noAuthGet.status === 401, 'Unauthenticated GET /api/bookings/:id rejected (401)');
+
+    const crossCustGet = await fetch(`${baseUrl}/api/bookings/${bookingId}`, {
+      headers: { Authorization: `Bearer ${cust2Token}` }
+    });
+    assert(crossCustGet.status === 403, 'Other customer GET /api/bookings/:id rejected (403)');
+
+    const custStatusUpdate = await fetch(`${baseUrl}/api/bookings/${bookingId}/status`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
+      body: JSON.stringify({ status: 'completed' })
+    });
+    assert(custStatusUpdate.status === 403, 'Customer trying to mark repair completed rejected (403)');
+
+    const nonAdminStats = await fetch(`${baseUrl}/api/admin/stats`, {
+      headers: { Authorization: `Bearer ${authToken}` }
+    });
+    assert(nonAdminStats.status === 403, 'Non-admin accessing /api/admin/stats rejected (403)');
+
+    // 10. Equipment Confirmation & Booking State Machine Validation
+    console.log('\n▶ [TEST 10] Testing Equipment Checklist & Workflow Transition Validation...');
+    const unconfirmedEquip = await fetch(`${baseUrl}/api/bookings/${bookingId}/confirm-equipment`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${mechToken}` },
+      body: JSON.stringify({ confirmedItems: ['Hydraulic Jack'], acknowledgeMissing: false })
+    });
+    assert(unconfirmedEquip.status === 400, 'Missing unconfirmed equipment rejected before dispatch (400)');
+
+    const confirmEquip = await fetch(`${baseUrl}/api/bookings/${bookingId}/confirm-equipment`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${mechToken}` },
+      body: JSON.stringify({ confirmedItems: ['Hydraulic Jack', 'Air Compressor'] })
+    });
+    assert(confirmEquip.status === 200 && (await confirmEquip.json() as any).booking.equipmentConfirmed === true, 'Equipment checklist confirmed and persisted');
+
+    // Invalid jump: accepted -> completed directly should fail
+    const invalidJumpRes = await fetch(`${baseUrl}/api/bookings/${bookingId}/status`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${mechToken}` },
+      body: JSON.stringify({ status: 'completed' })
+    });
+    assert(invalidJumpRes.status === 400, 'Invalid status transition (accepted -> completed) rejected (400)');
+
+    // Valid canonical workflow: accepted -> en_route (test live GPS + disconnect mid-trip) -> arrived -> in_progress -> completed
+    const enRouteRes = await fetch(`${baseUrl}/api/bookings/${bookingId}/status`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${mechToken}` },
+      body: JSON.stringify({ status: 'en_route', mechanicLat: 19.0580, mechanicLng: 72.8330 })
+    });
+    const enRouteData: any = await enRouteRes.json();
+    assert(enRouteRes.status === 200 && enRouteData.booking.status === 'en_route', 'Booking transitioned cleanly to "en_route"');
+
+    // 11. Mechanic Live GPS, Stale/Disconnected GPS & Routing Service / Fallback (while en_route!)
+    console.log('\n▶ [TEST 11] Testing Mechanic GPS Disconnect, Stale Detection & Routing Service/Outage...');
+    const liveGpsRes = await fetch(`${baseUrl}/api/mechanics/${assignedMechId}/status`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${mechToken}` },
+      body: JSON.stringify({ isOnline: true, lat: 19.0575, lng: 72.8320, accuracy: 18 })
+    });
+    const liveGpsData: any = await liveGpsRes.json();
+    assert(liveGpsRes.status === 200 && liveGpsData.profile.gpsStatus === 'live' && Boolean(liveGpsData.profile.lastLocationUpdatedAt), 'Timestamped mechanic GPS update sets gpsStatus=live');
+
+    // Disconnected GPS signal mid-trip
+    await fetch(`${baseUrl}/api/mechanics/${assignedMechId}/status`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${mechToken}` },
+      body: JSON.stringify({ isOnline: true, gpsDisconnected: true })
+    });
+    const discCheckRes = await fetch(`${baseUrl}/api/bookings/${bookingId}`, {
+      headers: { Authorization: `Bearer ${authToken}` }
+    });
+    const discCheckData: any = await discCheckRes.json();
+    assert(discCheckData.booking.mechanicGpsStatus === 'disconnected', 'Active en_route booking surfaces disconnected mechanic GPS status');
+
+    // Resume live GPS and finish remaining workflow steps
+    await fetch(`${baseUrl}/api/mechanics/${assignedMechId}/status`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${mechToken}` },
+      body: JSON.stringify({ isOnline: true, lat: 19.0592, lng: 72.8300, accuracy: 12 })
+    });
+
+    for (const step of [
+      { status: 'arrived', mechanicLat: 19.0596, mechanicLng: 72.8295 },
+      { status: 'in_progress' },
+      { status: 'completed' }
+    ]) {
+      const sRes = await fetch(`${baseUrl}/api/bookings/${bookingId}/status`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${mechToken}` },
+        body: JSON.stringify(step)
+      });
+      const sData: any = await sRes.json();
+      assert(sRes.status === 200 && sData.booking.status === step.status, `Booking transitioned cleanly to "${step.status}"`);
+    }
+
+    // Stale GPS timestamp check (>2m ago -> stale, >6m ago -> disconnected)
+    const fiveMinAgo = new Date(Date.now() - 5 * 60 * 1000).toISOString();
+    const tenMinAgo = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+    assert(getGpsFreshnessStatus(fiveMinAgo) === 'stale', 'GPS update 5 mins ago is detected as stale');
+    assert(getGpsFreshnessStatus(tenMinAgo) === 'disconnected', 'GPS update 10 mins ago is detected as disconnected');
+
+    // Routing service enabled (mock OSRM) vs unreachable routing service (internet outage fallback)
+    process.env.ROUTING_API_URL = mockOsrmUrl;
+    const osrmRoute = await calculateRouteAndEta(19.0570, 72.8350, 19.0680, 72.8510);
+    assert(osrmRoute.distanceSource === 'routing_service' && osrmRoute.roadDistanceKm === 4.8 && Array.isArray(osrmRoute.routeGeometry), 'Routing service computes road distance, ETA & polyline');
+
+    process.env.ROUTING_API_URL = 'http://127.0.0.1:59999/unreachable';
+    const fallbackRoute = await calculateRouteAndEta(19.0570, 72.8350, 19.0680, 72.8510);
+    assert(fallbackRoute.distanceSource === 'haversine_estimate' && fallbackRoute.roadDistanceKm > fallbackRoute.straightLineDistanceKm && Boolean(fallbackRoute.routingError), 'Routing outage falls back gracefully to Haversine road-factor estimate');
+    delete process.env.ROUTING_API_URL;
+
+    // 12. Payment, Invoice, Admin Stats & Restart Persistence
+    console.log('\n▶ [TEST 12] Testing Payment, Invoice, Admin Stats & Server Restart Persistence...');
+    const payRes = await fetch(`${baseUrl}/api/payments/process`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
+      body: JSON.stringify({ bookingId, amount: 500, method: 'upi', upiId: 'arun@okaxis' })
+    });
+    const payData: any = await payRes.json();
+    assert(payRes.status === 200 && payData.payment.status === 'success', 'Payment succeeded');
+
+    const invRes = await fetch(`${baseUrl}/api/payments/invoice/${bookingId}`, {
+      headers: { Authorization: `Bearer ${authToken}` }
+    });
+    assert(invRes.status === 200 && (await invRes.json() as any).invoice.bookingId === bookingId, 'Invoice retrieved for booking');
+
+    // Admin stats with real admin JWT
+    const adminUser = db.getUser('admin-1')!;
+    const adminToken = generateToken({ id: adminUser.id, email: adminUser.email, role: adminUser.role });
+    const adminStatsRes = await fetch(`${baseUrl}/api/admin/stats`, {
+      headers: { Authorization: `Bearer ${adminToken}` }
+    });
+    const adminStatsData: any = await adminStatsRes.json();
+    assert(adminStatsRes.status === 200 && adminStatsData.stats.totalBookings >= 1, 'Admin stats work with admin JWT');
+
+    const adminUsersRes = await fetch(`${baseUrl}/api/admin/users`, {
+      headers: { Authorization: `Bearer ${adminToken}` }
+    });
+    const adminUsersData: any = await adminUsersRes.json();
+    assert(adminUsersData.users.every((u: any) => u.password === undefined), 'Admin users endpoint strips password hashes');
+
+    // Simulate full server restart by clearing memory & reloading from disk
+    db.reloadFromDisk();
+    const persistedBooking = db.getBooking(bookingId);
+    assert(Boolean(persistedBooking) && persistedBooking?.status === 'payment_completed' && persistedBooking?.timeline.length >= 6, 'Booking & full timeline survive simulated server restart');
 
     console.log('\n====================================================');
     console.log(`📊 TEST RESULTS: ${passed} PASSED, ${failed} FAILED`);
     console.log('====================================================');
-
   } catch (err) {
     console.error('💥 Test execution threw an unexpected error:', err);
     failed++;
   } finally {
+    // Restore mechanic online statuses
+    for (const [mId, wasOnline] of originalOnlineMap.entries()) {
+      db.updateMechanicProfile(mId, { isOnline: wasOnline });
+    }
     server.close();
+    mockOsrmServer.close();
   }
 
   process.exit(failed > 0 ? 1 : 0);

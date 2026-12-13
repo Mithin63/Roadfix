@@ -3,6 +3,7 @@ import { useAuth } from '../../context/AuthContext';
 import { api } from '../../services/api';
 import { Booking, BookingStatus } from '../../types';
 import { MapLeaflet } from '../common/MapLeaflet';
+import { formatRelativeTime } from '../../utils/geo';
 import {
   Navigation,
   PhoneCall,
@@ -41,8 +42,9 @@ export const TrackingScreen: React.FC<TrackingScreenProps> = ({
   onBackToHome
 }) => {
   const { user, detectLocation } = useAuth();
-  const [booking, setBooking] = useState<Booking | null>(null);
+  const [booking, setBooking] = useState<(Booking & { mechanicOnline?: boolean }) | null>(null);
   const [loading, setLoading] = useState(true);
+  const [networkError, setNetworkError] = useState<string | null>(null);
   const [copiedLink, setCopiedLink] = useState(false);
   const [simulatedCall, setSimulatedCall] = useState(false);
   const [showCancelModal, setShowCancelModal] = useState(false);
@@ -64,16 +66,17 @@ export const TrackingScreen: React.FC<TrackingScreenProps> = ({
       if (bookingId) {
         const res = await api.getBooking(bookingId);
         setBooking(res.booking);
+        setNetworkError(null);
       } else if (user) {
         const res = await api.getBookings({ customerId: user.id });
         if (res.bookings && res.bookings.length > 0) {
-          // Select most recent active booking
-          const active = res.bookings.find(b => !['payment_completed', 'cancelled'].includes(b.status)) || res.bookings[0];
+          const active = res.bookings.find(b => !['completed', 'repair_completed', 'payment_completed', 'cancelled'].includes(b.status)) || res.bookings[0];
           setBooking(active);
         }
+        setNetworkError(null);
       }
-    } catch (err) {
-      console.error(err);
+    } catch (err: any) {
+      setNetworkError(err?.message || 'Unable to refresh live tracking. Check your connection.');
     } finally {
       setLoading(false);
     }
@@ -153,16 +156,24 @@ export const TrackingScreen: React.FC<TrackingScreenProps> = ({
       case 'requested': return 0;
       case 'accepted': return 1;
       case 'preparing_equipment':
+      case 'en_route':
       case 'travelling': return 2;
       case 'arrived': return 3;
       case 'diagnosis_started':
+      case 'in_progress':
       case 'repair_in_progress': return 4;
+      case 'completed':
       case 'repair_completed':
       case 'payment_completed': return 5;
       default: return 0;
     }
   };
   const currentStepIndex = getStepIndex(booking.status);
+
+  const getStepTimestamp = (stepIdx: number): string | null => {
+    const match = (booking.timeline || []).find(t => getStepIndex(t.status) === stepIdx);
+    return match ? match.timestamp : null;
+  };
 
   // Pending charges that need customer decision
   const pendingCharges = booking.additionalCharges?.filter(c => !c.approvedByCustomer);
@@ -210,6 +221,38 @@ export const TrackingScreen: React.FC<TrackingScreenProps> = ({
       </div>
 
       {/* Booking Cancelled Notice */}
+      {networkError && (
+        <div className="p-3 rounded-2xl bg-amber-500/15 border border-amber-500/40 text-amber-200 text-xs flex items-center justify-between gap-2">
+          <span>⚠️ {networkError}</span>
+          <button
+            onClick={fetchBooking}
+            className="px-3 py-1 rounded-lg bg-amber-500 text-slate-950 font-bold text-[11px]"
+          >
+            Retry
+          </button>
+        </div>
+      )}
+
+      {booking.status !== 'cancelled' && booking.status !== 'payment_completed' && (booking.mechanicGpsStatus === 'disconnected' || booking.mechanicGpsStatus === 'stale' || booking.mechanicOnline === false) && (
+        <div className="p-3.5 rounded-2xl bg-amber-500/10 border border-amber-500/40 text-amber-200 text-xs flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+            <span>
+              {booking.mechanicOnline === false
+                ? 'Mechanic appears offline. Showing last recorded coordinates.'
+                : booking.mechanicGpsStatus === 'disconnected'
+                ? 'Mechanic live GPS signal has not updated yet or is disconnected. Showing last known coordinates.'
+                : `Mechanic GPS signal is stale (last updated ${formatRelativeTime(booking.mechanicLocationUpdatedAt)}).`}
+            </span>
+          </div>
+          {booking.mechanicLocationUpdatedAt && (
+            <span className="font-mono text-[10px] text-amber-300 shrink-0">
+              {formatRelativeTime(booking.mechanicLocationUpdatedAt)}
+            </span>
+          )}
+        </div>
+      )}
+
       {booking.status === 'cancelled' && (
         <div className="p-4 rounded-2xl bg-red-500/15 light:bg-[#FEE2E2] border border-red-500/40 light:border-[#B91C1C] text-red-300 light:text-[#991B1B] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
@@ -347,12 +390,13 @@ export const TrackingScreen: React.FC<TrackingScreenProps> = ({
                     lat: booking.mechanicLat,
                     lng: booking.mechanicLng,
                     title: `Mechanic ${booking.mechanicName || ''}`,
-                    subtitle: `ETA: ~${booking.etaMinutes} mins`,
+                    subtitle: `ETA: ~${booking.etaMinutes} mins • GPS ${booking.mechanicGpsStatus || 'live'} (${formatRelativeTime(booking.mechanicLocationUpdatedAt)})`,
                     type: 'mechanic'
                   }
                 : undefined
             }
             showRoute={Boolean(booking.mechanicLat && booking.mechanicLng)}
+            routeGeometry={booking.routeGeometry}
             height="400px"
           />
 
@@ -380,13 +424,28 @@ export const TrackingScreen: React.FC<TrackingScreenProps> = ({
             </div>
 
             <div className="text-right">
+              <div className="flex items-center justify-end gap-1.5 mb-1">
+                <span className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded-full border ${
+                  booking.mechanicGpsStatus === 'live'
+                    ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-400'
+                    : booking.mechanicGpsStatus === 'stale'
+                    ? 'bg-amber-500/15 border-amber-500/30 text-amber-400'
+                    : 'bg-red-500/15 border-red-500/30 text-red-400'
+                }`}>
+                  {booking.mechanicGpsStatus === 'live'
+                    ? `GPS Live • ${formatRelativeTime(booking.mechanicLocationUpdatedAt)}`
+                    : booking.mechanicGpsStatus === 'stale'
+                    ? `GPS Stale • ${formatRelativeTime(booking.mechanicLocationUpdatedAt)}`
+                    : 'GPS Offline / Last Known'}
+                </span>
+              </div>
               <div className="text-[10px] text-[#94A3B8] dark:text-[#94A3B8] light:text-[#374151] uppercase tracking-wider font-heading">
-                {['arrived', 'diagnosis_started', 'repair_in_progress', 'repair_completed', 'payment_completed'].includes(booking.status)
+                {['arrived', 'diagnosis_started', 'in_progress', 'repair_in_progress', 'completed', 'repair_completed', 'payment_completed'].includes(booking.status)
                   ? 'Status'
                   : 'Estimated Arrival'}
               </div>
               <div className="text-base sm:text-lg font-black text-[#10B981] light:text-[#047857] flex items-center justify-end gap-1.5">
-                {['arrived', 'diagnosis_started', 'repair_in_progress', 'repair_completed', 'payment_completed'].includes(booking.status) ? (
+                {['arrived', 'diagnosis_started', 'in_progress', 'repair_in_progress', 'completed', 'repair_completed', 'payment_completed'].includes(booking.status) ? (
                   <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-emerald-400 light:text-[#047857] text-xs font-black uppercase">
                     <span className="w-2 h-2 rounded-full bg-emerald-400 animate-ping" />
                     On-Site
@@ -396,7 +455,8 @@ export const TrackingScreen: React.FC<TrackingScreenProps> = ({
                 )}
               </div>
               <div className="text-[10px] text-[#94A3B8] dark:text-[#94A3B8] light:text-[#374151]">
-                {booking.distanceKm} km away
+                {booking.roadDistanceKm ?? booking.distanceKm} km {booking.distanceSource === 'routing_service' ? '(Road route)' : 'road est.'}
+                {booking.straightLineDistanceKm !== undefined ? ` • ${booking.straightLineDistanceKm} km straight-line` : ''}
               </div>
             </div>
           </div>
@@ -431,6 +491,7 @@ export const TrackingScreen: React.FC<TrackingScreenProps> = ({
               {statusSteps.map((step, idx) => {
                 const isPassed = currentStepIndex > idx;
                 const isCurrent = currentStepIndex === idx;
+                const stepTs = getStepTimestamp(idx);
 
                 return (
                   <div key={step.id} className="relative group text-left">
@@ -473,6 +534,11 @@ export const TrackingScreen: React.FC<TrackingScreenProps> = ({
                         )}
                         {isPassed && (
                           <span className="text-[9px] text-emerald-400 font-bold">✓ Completed</span>
+                        )}
+                        {stepTs && (
+                          <span className="text-[9px] font-mono text-slate-400 ml-auto">
+                            {new Date(stepTs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                          </span>
                         )}
                       </div>
                       <p className="text-[11px] text-[#94A3B8] dark:text-[#94A3B8] light:text-[#374151] mt-0.5">
@@ -524,7 +590,7 @@ export const TrackingScreen: React.FC<TrackingScreenProps> = ({
             </div>
 
             {/* If repair is completed, show Proceed to Payment button */}
-            {booking.status === 'repair_completed' && (
+            {(booking.status === 'repair_completed' || booking.status === 'completed') && (
               <button
                 onClick={() => onOpenPayment(booking.id)}
                 className="w-full py-3 rounded-xl bg-[#10B981] hover:bg-emerald-400 text-[#080D1C] font-extrabold text-sm flex items-center justify-center gap-2 shadow-xl shadow-emerald-500/25 transition-transform hover:scale-[1.02]"

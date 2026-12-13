@@ -37,6 +37,9 @@ export interface MechanicProfile {
   baseServiceFee: number;
   currentLat: number;
   currentLng: number;
+  lastLocationUpdatedAt?: string;
+  locationAccuracyMeters?: number;
+  gpsStatus?: 'live' | 'stale' | 'disconnected';
   totalRepairs: number;
   todayEarnings: number;
   totalEarnings: number;
@@ -105,11 +108,14 @@ export interface AIDiagnosis {
 export type BookingStatus =
   | 'requested'
   | 'accepted'
+  | 'en_route'
   | 'preparing_equipment'
   | 'travelling'
   | 'arrived'
   | 'diagnosis_started'
+  | 'in_progress'
   | 'repair_in_progress'
+  | 'completed'
   | 'repair_completed'
   | 'payment_completed'
   | 'cancelled';
@@ -142,6 +148,15 @@ export interface BookingTimelineItem {
   status: BookingStatus;
   timestamp: string;
   note?: string;
+  updatedBy?: string;
+  actorRole?: UserRole | 'system';
+}
+
+export interface EquipmentChecklistItem {
+  name: string;
+  confirmed: boolean;
+  availableInInventory: boolean;
+  confirmedAt?: string;
 }
 
 export interface Booking {
@@ -169,8 +184,13 @@ export interface Booking {
   customerLat: number;
   customerLng: number;
   customerAddress: string;
+  locationAccuracyMeters?: number;
+  locationSource?: 'gps' | 'manual_pin' | 'geocoded_address';
+  locationUpdatedAt?: string;
   mechanicLat?: number;
   mechanicLng?: number;
+  mechanicLocationUpdatedAt?: string;
+  mechanicGpsStatus?: 'live' | 'stale' | 'disconnected';
   status: BookingStatus;
   timeline: BookingTimelineItem[];
   aiDiagnosis: AIDiagnosis;
@@ -181,7 +201,17 @@ export interface Booking {
   pricing: BookingPricing;
   etaMinutes: number;
   distanceKm: number;
+  straightLineDistanceKm?: number;
+  roadDistanceKm?: number;
+  distanceSource?: 'routing_service' | 'haversine_estimate';
+  etaSource?: 'routing_service' | 'haversine_estimate';
+  routeGeometry?: Array<[number, number]>;
+  equipmentChecklist?: EquipmentChecklistItem[];
+  equipmentConfirmed?: boolean;
+  equipmentConfirmedAt?: string;
+  missingEquipment?: string[];
   createdAt: string;
+  updatedAt?: string;
   completedAt?: string;
 }
 

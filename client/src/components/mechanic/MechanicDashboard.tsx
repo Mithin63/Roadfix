@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { useAuth } from '../../context/AuthContext';
 import { api } from '../../services/api';
 import { Booking, MechanicProfile } from '../../types';
+import { formatRelativeTime } from '../../utils/geo';
 import {
   Wrench,
   DollarSign,
@@ -35,6 +36,7 @@ export const MechanicDashboard: React.FC<MechanicDashboardProps> = ({
   const [completedJobs, setCompletedJobs] = useState<Booking[]>([]);
   const [reviews, setReviews] = useState<any[]>([]);
   const [loading, setLoading] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
   const [gpsStatus, setGpsStatus] = useState<'idle' | 'detecting' | 'granted' | 'denied' | 'unavailable'>('idle');
 
   const syncLocation = () => {
@@ -47,7 +49,13 @@ export const MechanicDashboard: React.FC<MechanicDashboardProps> = ({
       (pos) => {
         setGpsStatus('granted');
         if (user) {
-          api.updateMechanicStatus(user.id, profile ? profile.isOnline : true, pos.coords.latitude, pos.coords.longitude).catch(() => {});
+          api.updateMechanicStatus(
+            user.id,
+            profile ? profile.isOnline : true,
+            pos.coords.latitude,
+            pos.coords.longitude,
+            pos.coords.accuracy
+          ).catch(() => {});
         }
       },
       (err) => {
@@ -55,6 +63,9 @@ export const MechanicDashboard: React.FC<MechanicDashboardProps> = ({
           setGpsStatus('denied');
         } else {
           setGpsStatus('unavailable');
+        }
+        if (user) {
+          api.updateMechanicStatus(user.id, profile ? profile.isOnline : true, undefined, undefined, undefined, true).catch(() => {});
         }
       },
       { timeout: 8000, enableHighAccuracy: true }
@@ -77,9 +88,9 @@ export const MechanicDashboard: React.FC<MechanicDashboardProps> = ({
       const all = bookingsRes.bookings || [];
       const incoming = all.filter(b => b.status === 'requested');
       const active = all.find(b =>
-        ['accepted', 'preparing_equipment', 'travelling', 'arrived', 'diagnosis_started', 'repair_in_progress'].includes(b.status)
+        ['accepted', 'preparing_equipment', 'en_route', 'travelling', 'arrived', 'diagnosis_started', 'in_progress', 'repair_in_progress'].includes(b.status)
       );
-      const completed = all.filter(b => ['repair_completed', 'payment_completed'].includes(b.status));
+      const completed = all.filter(b => ['completed', 'repair_completed', 'payment_completed'].includes(b.status));
 
       setRequests(incoming);
       setActiveJob(active || null);
@@ -124,6 +135,11 @@ export const MechanicDashboard: React.FC<MechanicDashboardProps> = ({
   };
 
   const handleAcceptRequest = async (bookingId: string) => {
+    setActionError(null);
+    if (activeJob) {
+      setActionError(`Finish active job ${activeJob.id} before accepting another request.`);
+      return;
+    }
     try {
       let lat: number | undefined = undefined;
       let lng: number | undefined = undefined;
@@ -142,8 +158,8 @@ export const MechanicDashboard: React.FC<MechanicDashboardProps> = ({
       await api.updateBookingStatus(bookingId, 'accepted', 'Mechanic accepted service request', lat, lng);
       fetchMechanicData();
       onOpenJobScreen(bookingId);
-    } catch (err) {
-      console.error(err);
+    } catch (err: any) {
+      setActionError(err?.message || 'Unable to accept booking.');
     }
   };
 
@@ -207,9 +223,9 @@ export const MechanicDashboard: React.FC<MechanicDashboardProps> = ({
                 gpsStatus === 'denied' ? 'bg-rose-400' : 'bg-slate-500'
               }`} />
               <span className="text-[10px] text-slate-400 font-mono">
-                {gpsStatus === 'granted' ? 'Live GPS Active' :
+                {gpsStatus === 'granted' ? `Live GPS • ${formatRelativeTime(profile?.lastLocationUpdatedAt)}` :
                  gpsStatus === 'detecting' ? 'Acquiring GPS...' :
-                 gpsStatus === 'denied' ? 'GPS Denied (Base)' : 'GPS Ready'}
+                 gpsStatus === 'denied' ? 'GPS Denied (Base)' : 'GPS Disconnected'}
               </span>
             </div>
           </div>
@@ -317,6 +333,13 @@ export const MechanicDashboard: React.FC<MechanicDashboardProps> = ({
           <span className="text-xs text-[#94A3B8]">{requests.length} pending</span>
         </div>
 
+        {actionError && (
+          <div className="p-3 rounded-xl bg-red-500/15 border border-red-500/40 text-red-200 text-xs flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />
+            <span>{actionError}</span>
+          </div>
+        )}
+
         {requests.length === 0 ? (
           <div className="p-8 rounded-2xl bg-[#111A2E] border border-[#1E2C48] text-center text-xs text-[#94A3B8]">
             No pending incoming requests right now. Keep your toggle Online to receive requests.
@@ -370,11 +393,23 @@ export const MechanicDashboard: React.FC<MechanicDashboardProps> = ({
                     "{req.problemDescription}"
                   </p>
                   <div className="pt-1 flex flex-wrap gap-1">
-                    {req.aiDiagnosis?.requiredEquipment.map((eq, i) => (
-                      <span key={i} className="text-[10px] px-2 py-0.5 rounded bg-[#111A2E] text-[#94A3B8] border border-[#1E2C48]">
-                        🛠️ {eq}
-                      </span>
-                    ))}
+                    {req.aiDiagnosis?.requiredEquipment.map((eq, i) => {
+                      const hasTool = (profile?.equipment || []).some(pe =>
+                        pe.toLowerCase().includes(eq.toLowerCase()) || eq.toLowerCase().includes(pe.toLowerCase())
+                      );
+                      return (
+                        <span
+                          key={i}
+                          className={`text-[10px] px-2 py-0.5 rounded border ${
+                            hasTool
+                              ? 'bg-emerald-950/40 text-emerald-300 border-emerald-500/30'
+                              : 'bg-amber-950/50 text-amber-300 border-amber-500/40'
+                          }`}
+                        >
+                          {hasTool ? '✓' : '⚠ Missing:'} {eq}
+                        </span>
+                      );
+                    })}
                   </div>
                 </div>
 
@@ -387,10 +422,11 @@ export const MechanicDashboard: React.FC<MechanicDashboardProps> = ({
                     Decline
                   </button>
                   <button
+                    disabled={Boolean(activeJob)}
                     onClick={() => handleAcceptRequest(req.id)}
-                    className="py-2.5 rounded-xl bg-[#FFB51B] hover:bg-[#FFD166] text-[#080D1C] font-extrabold text-xs shadow-md shadow-[#FFB51B]/20 btn-primary-amber transition-colors"
+                    className="py-2.5 rounded-xl bg-[#FFB51B] hover:bg-[#FFD166] disabled:opacity-40 disabled:cursor-not-allowed text-[#080D1C] font-extrabold text-xs shadow-md shadow-[#FFB51B]/20 btn-primary-amber transition-colors"
                   >
-                    Accept & Dispatch
+                    {activeJob ? 'Finish Active Job First' : 'Accept & Dispatch'}
                   </button>
                 </div>
               </div>
