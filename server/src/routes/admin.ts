@@ -1,5 +1,5 @@
 import { Router, Request, Response } from 'express';
-import { db } from '../services/db';
+import { db, DatabasePersistenceError } from '../services/db';
 import { getDatabaseStatus } from '../config/database';
 import { PROBLEM_CATALOG } from '../data/seeds';
 import { authenticateToken, requireRole, sanitizeUser } from '../middleware/auth';
@@ -159,16 +159,44 @@ router.get('/complaints', (_req: Request, res: Response) => {
   res.json({ success: true, complaints });
 });
 
-router.patch('/complaints/:id', (req: Request, res: Response) => {
+router.patch('/complaints/:id', async (req: Request, res: Response) => {
   const { id } = req.params;
   const { status, resolutionNote } = req.body;
+  const allowedStatuses = ['open', 'investigating', 'resolved', 'dismissed'];
 
-  const updated = db.updateComplaintStatus(id, status, resolutionNote);
-  if (!updated) {
-    return res.status(404).json({ success: false, message: 'Complaint not found' });
+  if (!status || !allowedStatuses.includes(status)) {
+    return res.status(400).json({
+      success: false,
+      message: `Invalid complaint status '${status}'. Allowed: ${allowedStatuses.join(', ')}.`
+    });
   }
 
-  res.json({ success: true, complaint: updated });
+  try {
+    const updated = await db.updateComplaintStatus(
+      id,
+      status,
+      typeof resolutionNote === 'string' ? resolutionNote.trim() : undefined
+    );
+    if (!updated) {
+      return res.status(404).json({ success: false, message: 'Complaint not found' });
+    }
+
+    db.addNotification({
+      id: `notif-${Date.now()}-comp-adm`,
+      userId: updated.customerId,
+      title: `Complaint ${updated.status === 'resolved' ? 'Resolved ✅' : 'Updated'}`,
+      message: `Complaint ${updated.id} status updated to '${updated.status}'.${updated.resolutionNote ? ` Resolution: ${updated.resolutionNote}` : ''}`,
+      type: updated.status === 'resolved' ? 'success' : 'info',
+      bookingId: updated.bookingId,
+      read: false,
+      createdAt: new Date().toISOString()
+    });
+
+    res.json({ success: true, complaint: updated });
+  } catch (err: any) {
+    const statusCode = err instanceof DatabasePersistenceError ? err.statusCode : 503;
+    res.status(statusCode).json({ success: false, message: err?.message || 'Failed to persist complaint update.' });
+  }
 });
 
 // Problem catalog & pricing

@@ -142,3 +142,124 @@ export function getGpsFreshnessStatus(
   if (age > staleThresholdMs) return 'stale';
   return 'live';
 }
+
+export interface AddressCoordinateValidationResult {
+  valid: boolean;
+  error?: string;
+  distanceKm?: number;
+}
+
+const KNOWN_CITY_CENTROIDS: Array<{ names: string[]; lat: number; lng: number; maxRadiusKm: number }> = [
+  { names: ['mumbai', 'bombay', 'bandra', 'andheri', 'powai', 'dadar', 'worli', 'juhu', 'chembur', 'borivali', 'ghatkopar', 'goregaon', 'bkc'], lat: 19.0760, lng: 72.8777, maxRadiusKm: 60 },
+  { names: ['thane', 'navi mumbai', 'vashi', 'kalyan'], lat: 19.15, lng: 73.0, maxRadiusKm: 60 },
+  { names: ['new delhi', 'delhi', 'connaught place', 'noida', 'gurugram', 'gurgaon'], lat: 28.6139, lng: 77.2090, maxRadiusKm: 80 },
+  { names: ['bengaluru', 'bangalore', 'koramangala', 'indiranagar', 'whitefield'], lat: 12.9716, lng: 77.5946, maxRadiusKm: 70 },
+  { names: ['chennai', 'madras', 'adyar', 't. nagar', 't nagar', 'anna nagar'], lat: 13.0827, lng: 80.2707, maxRadiusKm: 70 },
+  { names: ['hyderabad', 'secunderabad', 'gachibowli', 'banjara hills'], lat: 17.3850, lng: 78.4867, maxRadiusKm: 70 },
+  { names: ['kolkata', 'calcutta', 'salt lake', 'howrah'], lat: 22.5726, lng: 88.3639, maxRadiusKm: 70 },
+  { names: ['pune', 'hinjewadi', 'kothrud', 'shivajinagar'], lat: 18.5204, lng: 73.8567, maxRadiusKm: 70 },
+  { names: ['ahmedabad', 'gandhinagar'], lat: 23.0225, lng: 72.5714, maxRadiusKm: 70 },
+  { names: ['jaipur'], lat: 26.9124, lng: 75.7873, maxRadiusKm: 70 },
+  { names: ['vijayawada', 'guntur', 'chebrolu', 'tenali'], lat: 16.40, lng: 80.55, maxRadiusKm: 80 },
+  { names: ['visakhapatnam', 'vizag'], lat: 17.6868, lng: 83.2185, maxRadiusKm: 70 }
+];
+
+const STREET_SUFFIX_REGEX = '\\s+(?:road|rd|street|st|marg|lane|avenue|ave|nagar|colony|chowk|bridge|highway|hwy|circle|square|flyover)\\b';
+
+export async function validateAddressMatchesCoordinates(
+  address: string,
+  lat: number,
+  lng: number,
+  options?: { verifiedLat?: unknown; verifiedLng?: unknown }
+): Promise<AddressCoordinateValidationResult> {
+  const trimmed = (address || '').trim();
+  if (!trimmed) {
+    return { valid: false, error: 'Address is required to match coordinates.' };
+  }
+
+  // 1. Check explicit client-side geocoded/verified coordinate pair if provided
+  if (options?.verifiedLat !== undefined && options?.verifiedLng !== undefined) {
+    const vCheck = validateCoordinates(options.verifiedLat, options.verifiedLng);
+    if (!vCheck.valid) {
+      return { valid: false, error: 'Confirmed address coordinates are invalid. Please click "Find on Map" or select a map pin.' };
+    }
+    const driftKm = calculateDistanceKm(vCheck.lat!, vCheck.lng!, lat, lng);
+    if (driftKm > 5) {
+      return {
+        valid: false,
+        distanceKm: driftKm,
+        error: `Submitted address was confirmed ${driftKm} km away from the selected GPS coordinates. Please re-confirm the location on the map.`
+      };
+    }
+  }
+
+  // 2. Check embedded coordinate labels e.g. "Pinned Location (19.0596, 72.8295)"
+  const embeddedMatch = trimmed.match(/\((-?\d{1,3}(?:\.\d+)?)\s*,\s*(-?\d{1,3}(?:\.\d+)?)\)/);
+  if (embeddedMatch) {
+    const embCheck = validateCoordinates(embeddedMatch[1], embeddedMatch[2]);
+    if (embCheck.valid) {
+      const driftKm = calculateDistanceKm(embCheck.lat!, embCheck.lng!, lat, lng);
+      if (driftKm > 5) {
+        return {
+          valid: false,
+          distanceKm: driftKm,
+          error: `Address label coordinates (${embCheck.lat}, ${embCheck.lng}) are ${driftKm} km away from submitted coordinates (${lat.toFixed(4)}, ${lng.toFixed(4)}).`
+        };
+      }
+    }
+  }
+
+  // 3. Deterministic offline check against well-known metro/city centroids (ignoring street names like "Mumbai Road")
+  const lower = trimmed.toLowerCase();
+  for (const city of KNOWN_CITY_CENTROIDS) {
+    for (const token of city.names) {
+      const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const tokenRegex = new RegExp(`(?:^|[,\\s])${escaped}(?=$|[,\\s\\.])(?!${STREET_SUFFIX_REGEX})`, 'i');
+      if (tokenRegex.test(lower)) {
+        const distKm = calculateDistanceKm(lat, lng, city.lat, city.lng);
+        if (distKm > city.maxRadiusKm) {
+          return {
+            valid: false,
+            distanceKm: distKm,
+            error: `Address mentions "${token}" (~${distKm} km away), which does not match your GPS coordinates (${lat.toFixed(4)}, ${lng.toFixed(4)}). Click "Find on Map" or pick the right pin.`
+          };
+        }
+      }
+    }
+  }
+
+  // 4. Optional live geocoding service check when GEOCODING_API_URL is configured
+  const geocodingBaseUrl = process.env.GEOCODING_API_URL?.trim();
+  if (geocodingBaseUrl) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 2500);
+    try {
+      const cleanBase = geocodingBaseUrl.replace(/\/+$/, '');
+      const url = `${cleanBase}?format=json&limit=1&q=${encodeURIComponent(trimmed)}`;
+      const res = await fetch(url, { signal: controller.signal });
+      if (res.ok) {
+        const data: any = await res.json();
+        const first = Array.isArray(data) ? data[0] : data?.results?.[0];
+        if (first && first.lat !== undefined && (first.lon !== undefined || first.lng !== undefined)) {
+          const geoCheck = validateCoordinates(first.lat, first.lon ?? first.lng);
+          if (geoCheck.valid) {
+            const distKm = calculateDistanceKm(lat, lng, geoCheck.lat!, geoCheck.lng!);
+            if (distKm > 40) {
+              return {
+                valid: false,
+                distanceKm: distKm,
+                error: `Submitted address resolves ${distKm} km away from your GPS coordinates. Please click "Find on Map" or re-pin your breakdown site.`
+              };
+            }
+          }
+        }
+      }
+    } catch {
+      // Graceful degradation when geocoder is unreachable
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  return { valid: true };
+}

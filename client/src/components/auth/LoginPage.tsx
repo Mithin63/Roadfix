@@ -36,6 +36,7 @@ import { api } from '../../services/api';
 import { VehicleCategory } from '../../types';
 import { VehicleFormFields, VehicleFormData } from '../common/VehicleFormFields';
 import { triggerHaptic } from '../../utils/haptics';
+import { isValidClientCoordinates } from '../../utils/geo';
 
 interface LoginPageProps {
   onSuccess?: () => void;
@@ -138,10 +139,31 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onSuccess, onClose }) => {
     }
   };
 
+  const hasResolvedGps =
+    Boolean(activeLocation.isRealGps) &&
+    activeLocation.locationSource === 'gps' &&
+    isValidClientCoordinates(activeLocation.lat, activeLocation.lng);
+
   const handleRegisterSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
     setSuccessMsg(null);
+
+    if (!hasResolvedGps) {
+      if (activeLocation.status === 'denied') {
+        setErrorMsg(
+          'Location permission is required to register with accurate GPS coordinates. Please allow browser location access and click "Retry GPS" below.'
+        );
+      } else if (activeLocation.status === 'detecting') {
+        setErrorMsg('Your GPS location is still being detected. Please wait a moment or click "Retry GPS".');
+      } else {
+        setErrorMsg(
+          activeLocation.errorMsg ||
+            'GPS location has not resolved yet. Fallback coordinates cannot be submitted during registration — please enable location services and click "Retry GPS".'
+        );
+      }
+      return;
+    }
 
     if (regRole === 'customer') {
       if (!vehicleData.type || !vehicleData.make || !vehicleData.model || !vehicleData.regNo) {
@@ -1224,6 +1246,61 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onSuccess, onClose }) => {
                         : 'bg-white border-2 border-[#111215] text-[#111215] shadow-[2px_2px_0px_#111215]'
                     }`}
                   />
+                </div>
+
+                <div>
+                  <label className={`block font-mono text-xs uppercase font-bold mb-1 ${
+                    isDark ? 'text-slate-300' : 'text-[#111215]'
+                  }`}>Verified GPS Location</label>
+                  <div className={`p-3 rounded-lg font-mono text-xs space-y-2 ${
+                    hasResolvedGps
+                      ? isDark ? 'bg-emerald-950/30 border border-emerald-500/40 text-emerald-200' : 'bg-emerald-50 border-2 border-emerald-700 text-emerald-900'
+                      : isDark ? 'bg-amber-950/30 border border-amber-500/40 text-amber-200' : 'bg-amber-50 border-2 border-[#111215] text-[#111215]'
+                  }`}>
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <MapPin className="w-3.5 h-3.5 shrink-0" />
+                        <span className="truncate font-bold">
+                          {hasResolvedGps
+                            ? `${activeLocation.address} (${activeLocation.lat.toFixed(4)}, ${activeLocation.lng.toFixed(4)})`
+                            : activeLocation.status === 'detecting'
+                            ? 'Detecting live GPS coordinates...'
+                            : activeLocation.status === 'denied'
+                            ? 'Location permission denied — allow access & retry'
+                            : 'GPS not yet resolved — enable location & retry'}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setErrorMsg(null);
+                          detectLocation();
+                        }}
+                        className="px-2.5 py-1 rounded bg-[#F59E0B] text-[#111215] font-bold text-[10px] uppercase shrink-0 flex items-center gap-1 cursor-pointer hover:bg-[#FBBF24]"
+                      >
+                        <RefreshCw className={`w-3 h-3 ${activeLocation.status === 'detecting' ? 'animate-spin' : ''}`} />
+                        <span>{activeLocation.status === 'detecting' ? 'Detecting...' : 'Retry GPS'}</span>
+                      </button>
+                    </div>
+                    {!hasResolvedGps && (
+                      <p className="text-[10px] opacity-90">
+                        {activeLocation.errorMsg || 'Real GPS permission is required to verify your registration location (no fallback coordinates are sent).'}
+                      </p>
+                    )}
+                    {hasResolvedGps && (
+                      <input
+                        type="text"
+                        value={regAddress}
+                        onChange={(e) => setRegAddress(e.target.value)}
+                        placeholder="Confirm street / locality label"
+                        className={`w-full px-3 py-1.5 rounded font-mono text-[11px] focus:outline-none ${
+                          isDark
+                            ? 'bg-[#0C0E14] border border-[#1E2638] text-white focus:border-[#F59E0B]'
+                            : 'bg-white border border-[#111215] text-[#111215]'
+                        }`}
+                      />
+                    )}
+                  </div>
                 </div>
 
                 {regRole === 'customer' && (

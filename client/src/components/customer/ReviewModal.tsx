@@ -30,27 +30,32 @@ export const ReviewModal: React.FC<ReviewModalProps> = ({
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [submitted, setSubmitted] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [loadWarning, setLoadWarning] = useState<string | null>(null);
+
+  const loadBookingInfo = () => {
+    if (!bookingId) return;
+    setLoadWarning(null);
+    api.getBooking(bookingId)
+      .then(res => {
+        if (res?.booking?.mechanicId) {
+          setResolvedMechanicId(res.booking.mechanicId);
+          setMechanicName(res.booking.mechanicName);
+        }
+      })
+      .catch((err: any) => {
+        setLoadWarning(err?.message || 'Unable to verify mechanic details over network; you can retry or submit directly.');
+      });
+  };
 
   useEffect(() => {
     if (isOpen) {
       document.body.style.overflow = 'hidden';
       setSubmitted(false);
       setErrorMsg(null);
+      setLoadWarning(null);
       setResolvedMechanicId(mechanicId);
       setMechanicName(undefined);
-
-      if (bookingId) {
-        api.getBooking(bookingId)
-          .then(res => {
-            if (res?.booking?.mechanicId) {
-              setResolvedMechanicId(res.booking.mechanicId);
-              setMechanicName(res.booking.mechanicName);
-            }
-          })
-          .catch(() => {
-            // Backend also resolves mechanicId directly from bookingId
-          });
-      }
+      loadBookingInfo();
     } else {
       document.body.style.overflow = '';
     }
@@ -61,9 +66,8 @@ export const ReviewModal: React.FC<ReviewModalProps> = ({
 
   if (!isOpen || !bookingId) return null;
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!user) return;
+  const submitReview = async () => {
+    if (isSubmitting || !user) return;
     setErrorMsg(null);
     setIsSubmitting(true);
 
@@ -90,6 +94,11 @@ export const ReviewModal: React.FC<ReviewModalProps> = ({
     } finally {
       setIsSubmitting(false);
     }
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    submitReview();
   };
 
   const StarRatingInput = ({ value, onChange, label }: { value: number; onChange: (v: number) => void; label: string }) => (
@@ -144,10 +153,32 @@ export const ReviewModal: React.FC<ReviewModalProps> = ({
           </div>
         ) : (
           <form onSubmit={handleSubmit} className="space-y-4">
+            {loadWarning && (
+              <div className="p-2.5 rounded-xl bg-amber-950/60 border border-amber-500/40 text-amber-200 text-[11px] flex items-center justify-between gap-2">
+                <span>{loadWarning}</span>
+                <button
+                  type="button"
+                  onClick={loadBookingInfo}
+                  className="px-2 py-0.5 rounded bg-amber-500 text-slate-950 font-bold text-[10px] shrink-0"
+                >
+                  Retry
+                </button>
+              </div>
+            )}
             {errorMsg && (
-              <div className="p-3 rounded-xl bg-red-950/70 border border-red-500/50 text-red-200 text-xs flex items-center gap-2">
-                <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />
-                <span>{errorMsg}</span>
+              <div className="p-3 rounded-xl bg-red-950/70 border border-red-500/50 text-red-200 text-xs flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />
+                  <span>{errorMsg}</span>
+                </div>
+                <button
+                  type="button"
+                  disabled={isSubmitting}
+                  onClick={submitReview}
+                  className="px-3 py-1 rounded-lg bg-red-500 hover:bg-red-400 text-white font-bold text-[11px] shrink-0"
+                >
+                  Retry
+                </button>
               </div>
             )}
 

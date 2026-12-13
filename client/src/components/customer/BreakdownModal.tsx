@@ -96,6 +96,11 @@ export const BreakdownModal: React.FC<BreakdownModalProps> = ({
   const [locationError, setLocationError] = useState<string | null>(null);
   const [isGeocoding, setIsGeocoding] = useState(false);
   const [addressDirty, setAddressDirty] = useState(false);
+  const [verifiedCoords, setVerifiedCoords] = useState<{ lat: number; lng: number; address: string } | null>(
+    activeLocation.isRealGps || activeLocation.locationSource === 'manual_pin' || activeLocation.locationSource === 'geocoded_address'
+      ? { lat: activeLocation.lat, lng: activeLocation.lng, address: activeLocation.address }
+      : null
+  );
 
   // Step 2: Vehicle (Starts blank with auto-suggestions)
   const [vehicles, setVehicles] = useState<Vehicle[]>([]);
@@ -127,9 +132,15 @@ export const BreakdownModal: React.FC<BreakdownModalProps> = ({
   // Primary problem helper for single-value compatibility
   const primaryProblemType = problemTypes.length > 0 ? problemTypes[0] : 'other';
 
+  // Step 2: Vehicle load/add error states
+  const [vehiclesError, setVehiclesError] = useState<string | null>(null);
+  const [vehicleFormError, setVehicleFormError] = useState<string | null>(null);
+  const [isAddingVehicle, setIsAddingVehicle] = useState(false);
+
   // Step 4: AI Diagnosis
   const [isDiagnosing, setIsDiagnosing] = useState(false);
   const [diagnosis, setDiagnosis] = useState<AIDiagnosis | null>(null);
+  const [diagnosisError, setDiagnosisError] = useState<string | null>(null);
 
   // Step 5: Mechanic Matching
   const [isMatching, setIsMatching] = useState(false);
@@ -137,6 +148,7 @@ export const BreakdownModal: React.FC<BreakdownModalProps> = ({
   const [selectedMechanic, setSelectedMechanic] = useState<MechanicMatchResult | null>(null);
   const [matchFallbackReason, setMatchFallbackReason] = useState<string | null>(null);
   const [matchSuggestions, setMatchSuggestions] = useState<string[]>([]);
+  const [matchingError, setMatchingError] = useState<string | null>(null);
 
   // Step 6: Confirmation
   const [isSubmittingBooking, setIsSubmittingBooking] = useState(false);
@@ -150,6 +162,7 @@ export const BreakdownModal: React.FC<BreakdownModalProps> = ({
       setLocationSource('gps');
       setLocationVerified(true);
       setAddressDirty(false);
+      setVerifiedCoords({ lat: activeLocation.lat, lng: activeLocation.lng, address: activeLocation.address });
       setLocationError(null);
     }
   }, [activeLocation]);
@@ -168,14 +181,23 @@ export const BreakdownModal: React.FC<BreakdownModalProps> = ({
   }, []);
 
   // Load customer's vehicles
+  const loadVehicles = async () => {
+    if (!user) return;
+    setVehiclesError(null);
+    try {
+      const res = await api.getVehicles(user.id);
+      setVehicles(res.vehicles || []);
+      if (res.vehicles && res.vehicles.length > 0 && !selectedVehicleId) {
+        setSelectedVehicleId(res.vehicles[0].id);
+      }
+    } catch (err: any) {
+      setVehiclesError(err?.message || 'Unable to load your saved vehicles.');
+    }
+  };
+
   useEffect(() => {
     if (user && isOpen) {
-      api.getVehicles(user.id).then(res => {
-        setVehicles(res.vehicles || []);
-        if (res.vehicles && res.vehicles.length > 0 && !selectedVehicleId) {
-          setSelectedVehicleId(res.vehicles[0].id);
-        }
-      });
+      loadVehicles();
     }
     if (preselectedProblem) {
       setProblemTypes(prev => prev.includes(preselectedProblem) ? prev : [preselectedProblem, ...prev.filter(p => p !== preselectedProblem)]);
@@ -202,6 +224,7 @@ export const BreakdownModal: React.FC<BreakdownModalProps> = ({
     setLocationSource('geocoded_address');
     setLocationVerified(true);
     setAddressDirty(false);
+    setVerifiedCoords({ lat: result.lat, lng: result.lng, address: result.displayName });
     setActiveLocation({
       lat: result.lat,
       lng: result.lng,
@@ -226,6 +249,7 @@ export const BreakdownModal: React.FC<BreakdownModalProps> = ({
     const resolvedAddr = await reverseGeocodeCoords(lat, lng);
     setIsGeocoding(false);
     setLocationAddress(resolvedAddr);
+    setVerifiedCoords({ lat, lng, address: resolvedAddr });
     setActiveLocation({
       lat,
       lng,
@@ -237,6 +261,14 @@ export const BreakdownModal: React.FC<BreakdownModalProps> = ({
   };
 
   const handleNextToVehicle = () => {
+    if (isGeocoding) {
+      setLocationError('Still resolving map coordinates. Please wait a moment.');
+      return;
+    }
+    if (addressDirty) {
+      setLocationError('You modified the address text. Click "Find on Map" or select a pin on the map to confirm the updated location before proceeding.');
+      return;
+    }
     if (!isValidClientCoordinates(coords.lat, coords.lng)) {
       setLocationError('Valid GPS coordinates are required. Enable GPS, search an address, or click on the map to pin.');
       return;
@@ -255,7 +287,9 @@ export const BreakdownModal: React.FC<BreakdownModalProps> = ({
 
   const handleAddNewVehicle = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!user || !newVehicle.type || !newVehicle.make || !newVehicle.model || !newVehicle.regNo) return;
+    if (isAddingVehicle || !user || !newVehicle.type || !newVehicle.make || !newVehicle.model || !newVehicle.regNo) return;
+    setIsAddingVehicle(true);
+    setVehicleFormError(null);
     try {
       const res = await api.addVehicle({
         type: newVehicle.type as VehicleCategory,
@@ -279,8 +313,10 @@ export const BreakdownModal: React.FC<BreakdownModalProps> = ({
         color: 'White'
       });
       setShowAddVehicle(false);
-    } catch (err) {
-      console.error(err);
+    } catch (err: any) {
+      setVehicleFormError(err?.message || 'Failed to save vehicle. Please retry.');
+    } finally {
+      setIsAddingVehicle(false);
     }
   };
 
@@ -397,6 +433,7 @@ export const BreakdownModal: React.FC<BreakdownModalProps> = ({
 
   // Run AI Diagnosis with multi-problem support
   const handleRunDiagnosis = async () => {
+    if (isDiagnosing) return;
     const chosenVehicle = vehicles.find(v => v.id === selectedVehicleId) || {
       type: 'car' as VehicleCategory,
       make: 'Vehicle',
@@ -404,6 +441,7 @@ export const BreakdownModal: React.FC<BreakdownModalProps> = ({
     };
 
     setIsDiagnosing(true);
+    setDiagnosisError(null);
     setCurrentStep(4);
 
     const activeProblems = problemTypes.length > 0 ? problemTypes : ['other' as BreakdownProblem];
@@ -419,8 +457,8 @@ export const BreakdownModal: React.FC<BreakdownModalProps> = ({
         imageDataUri: uploadedPhotoUrl || undefined
       });
       setDiagnosis(res.diagnosis);
-    } catch (err) {
-      console.error(err);
+    } catch (err: any) {
+      setDiagnosisError(err?.message || 'Unable to run AI breakdown diagnosis. Please check your connection and retry.');
     } finally {
       setIsDiagnosing(false);
     }
@@ -428,8 +466,9 @@ export const BreakdownModal: React.FC<BreakdownModalProps> = ({
 
   // Run Matching
   const handleFindMechanics = async () => {
-    if (!diagnosis) return;
+    if (isMatching || !diagnosis) return;
     setIsMatching(true);
+    setMatchingError(null);
     setCurrentStep(5);
 
     const chosenVehicle = vehicles.find(v => v.id === selectedVehicleId);
@@ -452,8 +491,8 @@ export const BreakdownModal: React.FC<BreakdownModalProps> = ({
       } else {
         setSelectedMechanic(null);
       }
-    } catch (err) {
-      console.error(err);
+    } catch (err: any) {
+      setMatchingError(err?.message || 'Could not search nearby mechanics due to a network or server error.');
     } finally {
       setIsMatching(false);
     }
@@ -465,7 +504,13 @@ export const BreakdownModal: React.FC<BreakdownModalProps> = ({
       e.preventDefault();
       e.stopPropagation();
     }
+    if (isSubmittingBooking) return;
     setBookingError(null);
+
+    if (addressDirty) {
+      setBookingError('Your breakdown address was edited without map confirmation. Please go back to Step 1 and confirm on the map.');
+      return;
+    }
 
     // Resolve vehicle ID
     let resolvedVehicleId = selectedVehicleId;
@@ -505,6 +550,8 @@ export const BreakdownModal: React.FC<BreakdownModalProps> = ({
         customerLat: coords.lat,
         customerLng: coords.lng,
         customerAddress: locationAddress || 'Current Roadside Location',
+        verifiedLat: verifiedCoords?.lat,
+        verifiedLng: verifiedCoords?.lng,
         locationAccuracyMeters: locationSource === 'gps' ? activeLocation.accuracy : undefined,
         locationSource,
         locationUpdatedAt: activeLocation.timestamp ? new Date(activeLocation.timestamp).toISOString() : new Date().toISOString(),
@@ -647,8 +694,15 @@ export const BreakdownModal: React.FC<BreakdownModalProps> = ({
                   type="text"
                   value={locationAddress}
                   onChange={(e) => {
-                    setLocationAddress(e.target.value);
-                    setAddressDirty(true);
+                    const nextVal = e.target.value;
+                    setLocationAddress(nextVal);
+                    const matchesConfirmed =
+                      Boolean(verifiedCoords) &&
+                      nextVal.trim() === verifiedCoords!.address.trim() &&
+                      coords.lat === verifiedCoords!.lat &&
+                      coords.lng === verifiedCoords!.lng;
+                    setAddressDirty(!matchesConfirmed);
+                    setLocationError(null);
                   }}
                   placeholder="Enter current roadside location or landmark..."
                   className="flex-1 px-4 py-3 rounded-xl bg-slate-950 border border-slate-700 text-sm text-white focus:outline-none focus:border-amber-400"
@@ -664,8 +718,8 @@ export const BreakdownModal: React.FC<BreakdownModalProps> = ({
               </div>
 
               {addressDirty && (
-                <div className="text-[11px] text-amber-300 flex items-center justify-between gap-2 px-1">
-                  <span>Address text changed — click "Find on Map" if you want coordinates updated to match this address.</span>
+                <div className="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/40 text-[11px] text-amber-300 flex items-center justify-between gap-2">
+                  <span>Address text was edited — click <strong>Find on Map</strong> or tap a pin on the map to confirm coordinates match before continuing.</span>
                 </div>
               )}
 
@@ -711,8 +765,10 @@ export const BreakdownModal: React.FC<BreakdownModalProps> = ({
                 </div>
 
                 <button
+                  type="button"
+                  disabled={addressDirty || isGeocoding || !locationVerified}
                   onClick={handleNextToVehicle}
-                  className="px-6 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs flex items-center gap-2 transition-all shadow-lg shadow-amber-500/20"
+                  className="px-6 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-50 disabled:cursor-not-allowed text-slate-950 font-bold text-xs flex items-center gap-2 transition-all shadow-lg shadow-amber-500/20"
                 >
                   <span>Confirm Location & Select Vehicle</span>
                   <ChevronRight className="w-4 h-4" />
@@ -741,6 +797,19 @@ export const BreakdownModal: React.FC<BreakdownModalProps> = ({
                   {showAddVehicle ? 'Cancel' : '+ Add New Vehicle'}
                 </button>
               </div>
+
+              {vehiclesError && (
+                <div className="p-3 rounded-xl bg-red-950/70 border border-red-500/50 text-red-200 text-xs flex items-center justify-between gap-2">
+                  <span>{vehiclesError}</span>
+                  <button
+                    type="button"
+                    onClick={loadVehicles}
+                    className="px-3 py-1 rounded bg-red-500 text-white font-bold text-[11px]"
+                  >
+                    Retry
+                  </button>
+                </div>
+              )}
 
               {/* Existing vehicles cards */}
               {!showAddVehicle && (
@@ -788,13 +857,19 @@ export const BreakdownModal: React.FC<BreakdownModalProps> = ({
                     compact={true}
                   />
 
+                  {vehicleFormError && (
+                    <div className="p-3 rounded-xl bg-red-950/70 border border-red-500/50 text-red-200 text-xs flex items-center justify-between gap-2">
+                      <span>{vehicleFormError}</span>
+                    </div>
+                  )}
+
                   <div className="flex justify-end pt-2">
                     <button
                       type="submit"
-                      disabled={!newVehicle.type || !newVehicle.make || !newVehicle.model || !newVehicle.regNo}
+                      disabled={isAddingVehicle || !newVehicle.type || !newVehicle.make || !newVehicle.model || !newVehicle.regNo}
                       className="px-5 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-50 disabled:cursor-not-allowed text-slate-950 font-bold text-xs transition-colors shadow-lg shadow-amber-500/20"
                     >
-                      Save & Select Vehicle
+                      {isAddingVehicle ? 'Saving Vehicle...' : 'Save & Select Vehicle'}
                     </button>
                   </div>
                 </form>
@@ -1086,6 +1161,32 @@ export const BreakdownModal: React.FC<BreakdownModalProps> = ({
                     Evaluating failure modes, estimating repair costs, and compiling equipment checklist.
                   </p>
                 </div>
+              ) : diagnosisError ? (
+                <div className="space-y-4">
+                  <div className="p-5 rounded-2xl bg-red-950/60 border border-red-500/50 text-red-200 text-xs space-y-3">
+                    <div className="flex items-center gap-2 font-bold text-sm text-red-300">
+                      <AlertCircle className="w-5 h-5 text-red-400 shrink-0" />
+                      <span>AI Diagnosis Request Failed</span>
+                    </div>
+                    <p>{diagnosisError}</p>
+                    <div className="flex items-center gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={handleRunDiagnosis}
+                        className="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs"
+                      >
+                        Retry Diagnosis
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setCurrentStep(3)}
+                        className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold text-xs"
+                      >
+                        Back to Details
+                      </button>
+                    </div>
+                  </div>
+                </div>
               ) : diagnosis ? (
                 <div className="space-y-4">
                   <div className="p-4 rounded-2xl bg-amber-500/10 border border-amber-500/30 flex items-start justify-between gap-4">
@@ -1270,7 +1371,22 @@ export const BreakdownModal: React.FC<BreakdownModalProps> = ({
                     </div>
                   )}
 
-                  {matchedMechanics.length === 0 ? (
+                  {matchingError ? (
+                    <div className="p-5 rounded-2xl bg-red-950/60 border border-red-500/50 text-red-200 text-xs space-y-3">
+                      <div className="flex items-center gap-2 font-bold text-sm text-red-300">
+                        <AlertCircle className="w-5 h-5 text-red-400 shrink-0" />
+                        <span>Mechanic Search Failed</span>
+                      </div>
+                      <p>{matchingError}</p>
+                      <button
+                        type="button"
+                        onClick={handleFindMechanics}
+                        className="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs"
+                      >
+                        Retry Mechanic Search
+                      </button>
+                    </div>
+                  ) : matchedMechanics.length === 0 ? (
                     <div className="p-8 text-center text-slate-400 text-xs space-y-2 bg-slate-950/60 rounded-2xl border border-slate-800">
                       <p className="font-bold text-slate-200">No suitable mechanics are currently available.</p>
                       <p>Please check your pinned location, retry shortly, or trigger Emergency SOS for immediate towing & highway patrol helplines.</p>
@@ -1503,9 +1619,19 @@ export const BreakdownModal: React.FC<BreakdownModalProps> = ({
               </div>
 
               {bookingError && (
-                <div className="animate-error-shake p-3.5 rounded-xl bg-red-950/80 border border-red-500/60 text-red-200 text-xs flex items-center gap-2.5">
-                  <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />
-                  <span>{bookingError}</span>
+                <div className="animate-error-shake p-3.5 rounded-xl bg-red-950/80 border border-red-500/60 text-red-200 text-xs flex items-center justify-between gap-2.5">
+                  <div className="flex items-center gap-2">
+                    <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />
+                    <span>{bookingError}</span>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={isSubmittingBooking}
+                    onClick={() => handleConfirmBooking()}
+                    className="px-3 py-1 rounded-lg bg-red-500 hover:bg-red-400 text-white font-bold text-[11px] shrink-0"
+                  >
+                    Retry
+                  </button>
                 </div>
               )}
 

@@ -1160,29 +1160,45 @@ class DatabaseStore {
 
   // Complaints
   getAllComplaints(): Complaint[] {
-    return Array.from(this.complaints.values());
+    return Array.from(this.complaints.values()).sort(
+      (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+    );
   }
 
-  createComplaint(complaint: Complaint): Complaint {
-    this.complaints.set(complaint.id, complaint);
-    this.saveToFile();
-    this.persistToMongo('createComplaint', () =>
+  getComplaintsByCustomer(customerId: string): Complaint[] {
+    return this.getAllComplaints().filter(c => c.customerId === customerId);
+  }
+
+  getComplaintById(id: string): Complaint | undefined {
+    return this.complaints.get(id);
+  }
+
+  async createComplaint(complaint: Complaint): Promise<Complaint> {
+    await this.persistToMongoStrict('createComplaint', () =>
       ComplaintModel.findOneAndUpdate({ id: complaint.id }, complaint, { upsert: true, returnDocument: 'after' })
     );
+    this.complaints.set(complaint.id, complaint);
+    this.saveToFile();
     return complaint;
   }
 
-  updateComplaintStatus(id: string, status: Complaint['status'], resolutionNote?: string): Complaint | undefined {
-    const comp = this.complaints.get(id);
-    if (!comp) return undefined;
-    comp.status = status;
-    if (resolutionNote) comp.resolutionNote = resolutionNote;
-    this.complaints.set(id, comp);
-    this.saveToFile();
-    this.persistToMongo('updateComplaintStatus', () =>
-      ComplaintModel.findOneAndUpdate({ id }, comp, { upsert: true, returnDocument: 'after' })
+  async updateComplaintStatus(id: string, status: Complaint['status'], resolutionNote?: string): Promise<Complaint | undefined> {
+    const existing = this.complaints.get(id);
+    if (!existing) return undefined;
+    const now = new Date().toISOString();
+    const updated: Complaint = {
+      ...existing,
+      status,
+      updatedAt: now,
+      ...(resolutionNote !== undefined ? { resolutionNote } : {}),
+      ...(status === 'resolved' || status === 'dismissed' ? { resolvedAt: now } : {})
+    };
+    await this.persistToMongoStrict('updateComplaintStatus', () =>
+      ComplaintModel.findOneAndUpdate({ id }, updated, { upsert: true, returnDocument: 'after' })
     );
-    return comp;
+    this.complaints.set(id, updated);
+    this.saveToFile();
+    return updated;
   }
 }
 

@@ -48,18 +48,32 @@ export const MechanicJobScreen: React.FC<MechanicJobScreenProps> = ({
 
   const [gpsActive, setGpsActive] = useState<boolean>(false);
   const [gpsError, setGpsError] = useState<string | null>(null);
+  const [fetchError, setFetchError] = useState<string | null>(null);
   const [statusError, setStatusError] = useState<string | null>(null);
+  const [retryStatusAction, setRetryStatusAction] = useState<(() => void) | null>(null);
+  const [isUpdatingStatus, setIsUpdatingStatus] = useState(false);
   const [checkedEquipment, setCheckedEquipment] = useState<string[]>([]);
   const [equipmentSaving, setEquipmentSaving] = useState(false);
+  const [isSavingNotes, setIsSavingNotes] = useState(false);
+  const [notesError, setNotesError] = useState<string | null>(null);
+  const [notesSavedMsg, setNotesSavedMsg] = useState<string | null>(null);
+  const [isAddingPart, setIsAddingPart] = useState(false);
+  const [partError, setPartError] = useState<string | null>(null);
+  const [isRequestingCharge, setIsRequestingCharge] = useState(false);
+  const [chargeError, setChargeError] = useState<string | null>(null);
+  const initializedBookingRef = React.useRef<string | null>(null);
 
   const fetchJob = async () => {
     try {
-      setLoading(true);
       const res = await api.getBooking(bookingId);
       setBooking(res.booking);
-      setDiagnosisNotes(res.booking.mechanicDiagnosisNotes || '');
-      setWorkPerformed(res.booking.workPerformed || '');
-      setLabourCharge(res.booking.pricing.labour);
+      setFetchError(null);
+      if (initializedBookingRef.current !== res.booking.id) {
+        initializedBookingRef.current = res.booking.id;
+        setDiagnosisNotes(res.booking.mechanicDiagnosisNotes || '');
+        setWorkPerformed(res.booking.workPerformed || '');
+        setLabourCharge(res.booking.pricing.labour);
+      }
       if (res.booking.equipmentChecklist && res.booking.equipmentChecklist.length > 0) {
         setCheckedEquipment(prev =>
           prev.length > 0
@@ -69,8 +83,8 @@ export const MechanicJobScreen: React.FC<MechanicJobScreenProps> = ({
       } else if (res.booking.aiDiagnosis?.requiredEquipment) {
         setCheckedEquipment(prev => prev.length > 0 ? prev : res.booking.aiDiagnosis.requiredEquipment);
       }
-    } catch (err) {
-      console.error(err);
+    } catch (err: any) {
+      setFetchError(err?.message || 'Unable to load or refresh booking telemetry.');
     } finally {
       setLoading(false);
     }
@@ -119,25 +133,30 @@ export const MechanicJobScreen: React.FC<MechanicJobScreenProps> = ({
   };
 
   const handleConfirmEquipment = async (acknowledgeMissing: boolean = false) => {
-    if (!booking) return;
+    if (!booking || equipmentSaving) return;
     setEquipmentSaving(true);
     setStatusError(null);
+    setRetryStatusAction(null);
     try {
       const res = await api.confirmBookingEquipment(booking.id, checkedEquipment, acknowledgeMissing);
       setBooking(res.booking);
     } catch (err: any) {
       setStatusError(err?.message || 'Please confirm all required equipment items before dispatch.');
+      setRetryStatusAction(() => () => handleConfirmEquipment(acknowledgeMissing));
     } finally {
       setEquipmentSaving(false);
     }
   };
 
   const handleUpdateStatus = async (newStatus: BookingStatus, note?: string) => {
+    if (isUpdatingStatus) return;
     setStatusError(null);
+    setRetryStatusAction(null);
     if ((newStatus === 'travelling' || newStatus === 'en_route') && booking && !booking.equipmentConfirmed) {
       setStatusError('Please confirm the Pre-Dispatch Equipment Checklist below before going En Route.');
       return;
     }
+    setIsUpdatingStatus(true);
     try {
       let lat: number | undefined = undefined;
       let lng: number | undefined = undefined;
@@ -157,13 +176,17 @@ export const MechanicJobScreen: React.FC<MechanicJobScreenProps> = ({
       const res = await api.updateBookingStatus(bookingId, newStatus, note, lat, lng, checkedEquipment);
       setBooking(res.booking);
     } catch (err: any) {
-      setStatusError(err?.message || 'Unable to update booking status.');
+      setStatusError(err?.message || 'Unable to update booking status. Please retry.');
+      setRetryStatusAction(() => () => handleUpdateStatus(newStatus, note));
+    } finally {
+      setIsUpdatingStatus(false);
     }
   };
 
-  const handleAddSparePart = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!partName || !partPrice) return;
+  const submitSparePart = async () => {
+    if (isAddingPart || !partName || !partPrice) return;
+    setIsAddingPart(true);
+    setPartError(null);
     try {
       const res = await api.addSparePart(bookingId, {
         name: partName,
@@ -174,26 +197,45 @@ export const MechanicJobScreen: React.FC<MechanicJobScreenProps> = ({
       setPartName('');
       setPartPrice(0);
       setPartQty(1);
-    } catch (err) {
-      console.error(err);
+    } catch (err: any) {
+      setPartError(err?.message || 'Failed to add spare part. Please retry.');
+    } finally {
+      setIsAddingPart(false);
     }
   };
 
-  const handleRequestCharge = async (e: React.FormEvent) => {
+  const handleAddSparePart = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!chargeDesc || !chargeAmount) return;
+    submitSparePart();
+  };
+
+  const submitChargeRequest = async () => {
+    if (isRequestingCharge || !chargeDesc || !chargeAmount) return;
+    setIsRequestingCharge(true);
+    setChargeError(null);
     try {
       const res = await api.requestAdditionalCharge(bookingId, chargeDesc, chargeAmount);
       setBooking(res.booking);
       setChargeDesc('');
       setChargeAmount(0);
       setShowAddCharge(false);
-    } catch (err) {
-      console.error(err);
+    } catch (err: any) {
+      setChargeError(err?.message || 'Failed to send additional charge request. Please retry.');
+    } finally {
+      setIsRequestingCharge(false);
     }
   };
 
+  const handleRequestCharge = async (e: React.FormEvent) => {
+    e.preventDefault();
+    submitChargeRequest();
+  };
+
   const handleSaveNotesAndLabour = async () => {
+    if (isSavingNotes) return;
+    setIsSavingNotes(true);
+    setNotesError(null);
+    setNotesSavedMsg(null);
     try {
       const res = await api.updatePricing(bookingId, {
         labour: labourCharge,
@@ -201,15 +243,46 @@ export const MechanicJobScreen: React.FC<MechanicJobScreenProps> = ({
         mechanicDiagnosisNotes: diagnosisNotes
       });
       setBooking(res.booking);
-      alert('Diagnostic notes and labour charge updated successfully.');
-    } catch (err) {
-      console.error(err);
+      setNotesSavedMsg('Diagnostic notes and labour charge saved.');
+    } catch (err: any) {
+      setNotesError(err?.message || 'Failed to save diagnostic notes and labour charge. Please retry.');
+    } finally {
+      setIsSavingNotes(false);
     }
   };
 
-  if (loading || !booking) {
+  if (loading && !booking) {
     return (
       <div className="py-20 text-center text-xs text-[#94A3B8]">Loading job details...</div>
+    );
+  }
+
+  if (!booking) {
+    return (
+      <div className="p-6 rounded-3xl bg-[#111A2E] border border-red-500/40 text-center space-y-3 max-w-md mx-auto my-8">
+        <AlertTriangle className="w-8 h-8 text-red-400 mx-auto" />
+        <h3 className="text-sm font-bold text-white">Could not load job details</h3>
+        <p className="text-xs text-red-200">{fetchError || 'Booking not found or unreachable.'}</p>
+        <div className="flex items-center justify-center gap-2 pt-1">
+          <button
+            type="button"
+            onClick={() => {
+              setLoading(true);
+              fetchJob();
+            }}
+            className="px-4 py-2 rounded-xl bg-[#FFB51B] text-[#080D1C] font-bold text-xs"
+          >
+            Retry
+          </button>
+          <button
+            type="button"
+            onClick={onBack}
+            className="px-4 py-2 rounded-xl bg-[#080D1C] text-[#94A3B8] border border-[#1E2C48] font-semibold text-xs"
+          >
+            Back
+          </button>
+        </div>
+      </div>
     );
   }
 
@@ -282,6 +355,19 @@ export const MechanicJobScreen: React.FC<MechanicJobScreenProps> = ({
         </div>
       </div>
 
+      {fetchError && (
+        <div className="p-3 rounded-2xl bg-red-950/70 border border-red-500/50 text-red-200 text-xs flex items-center justify-between gap-2">
+          <span>⚠️ {fetchError}</span>
+          <button
+            type="button"
+            onClick={fetchJob}
+            className="px-3 py-1 rounded-lg bg-red-500 text-white font-bold text-[11px] shrink-0"
+          >
+            Retry
+          </button>
+        </div>
+      )}
+
       {gpsError && (
         <div className="p-3 rounded-2xl bg-amber-500/15 border border-amber-500/40 text-amber-200 text-xs flex items-center gap-2">
           <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
@@ -290,32 +376,57 @@ export const MechanicJobScreen: React.FC<MechanicJobScreenProps> = ({
       )}
 
       {statusError && (
-        <div className="p-3 rounded-2xl bg-red-500/15 border border-red-500/40 text-red-200 text-xs flex items-center gap-2">
-          <AlertTriangle className="w-4 h-4 text-red-400 shrink-0" />
-          <span>{statusError}</span>
+        <div className="p-3 rounded-2xl bg-red-500/15 border border-red-500/40 text-red-200 text-xs flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 text-red-400 shrink-0" />
+            <span>{statusError}</span>
+          </div>
+          {retryStatusAction && (
+            <button
+              type="button"
+              disabled={isUpdatingStatus || equipmentSaving}
+              onClick={retryStatusAction}
+              className="px-3 py-1 rounded-lg bg-red-500 hover:bg-red-400 text-white font-bold text-[11px] shrink-0"
+            >
+              Retry
+            </button>
+          )}
         </div>
       )}
 
       {/* STATUS CONTROLLER BUTTONS (Section 10) */}
       <div className="p-5 rounded-3xl bg-[#111A2E] border border-[#1E2C48] space-y-3">
-        <h3 className="text-xs font-bold uppercase tracking-wider text-[#FFB51B] font-heading">
-          Job Status Progression Workflow
-        </h3>
+        <div className="flex items-center justify-between gap-2">
+          <h3 className="text-xs font-bold uppercase tracking-wider text-[#FFB51B] font-heading">
+            Job Status Progression Workflow
+          </h3>
+          {!booking.equipmentConfirmed && ['accepted', 'preparing_equipment'].includes(booking.status) && (
+            <span className="text-[11px] text-amber-300 font-semibold">
+              Confirm equipment checklist below before En Route
+            </span>
+          )}
+        </div>
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
           <button
-            disabled={['en_route', 'travelling', 'arrived', 'diagnosis_started', 'in_progress', 'repair_in_progress', 'completed', 'repair_completed', 'payment_completed', 'cancelled'].includes(booking.status)}
+            type="button"
+            disabled={
+              isUpdatingStatus ||
+              !['accepted', 'preparing_equipment'].includes(booking.status) ||
+              !booking.equipmentConfirmed
+            }
             onClick={() => handleUpdateStatus('travelling', 'Mechanic is en route with confirmed equipment and live telemetry')}
             className={`p-3 rounded-xl border text-xs font-bold transition-all disabled:cursor-not-allowed ${
               ['en_route', 'travelling', 'arrived', 'diagnosis_started', 'in_progress', 'repair_in_progress', 'completed', 'repair_completed', 'payment_completed'].includes(booking.status)
                 ? 'bg-[#10B981]/20 border-[#10B981]/40 text-[#10B981]'
-                : 'bg-[#080D1C] border-[#1E2C48] hover:border-[#FFB51B] text-[#94A3B8] hover:text-[#F1F5F9]'
+                : 'bg-[#080D1C] border-[#1E2C48] hover:border-[#FFB51B] text-[#94A3B8] hover:text-[#F1F5F9] disabled:opacity-50'
             }`}
           >
             1. En Route
           </button>
 
           <button
-            disabled={!['accepted', 'preparing_equipment', 'en_route', 'travelling'].includes(booking.status)}
+            type="button"
+            disabled={isUpdatingStatus || !['en_route', 'travelling'].includes(booking.status)}
             onClick={() => handleUpdateStatus('arrived', 'Mechanic has arrived at breakdown site')}
             className={`p-3 rounded-xl border text-xs font-bold transition-all disabled:cursor-not-allowed ${
               ['arrived', 'diagnosis_started', 'in_progress', 'repair_in_progress', 'completed', 'repair_completed', 'payment_completed'].includes(booking.status)
@@ -327,7 +438,8 @@ export const MechanicJobScreen: React.FC<MechanicJobScreenProps> = ({
           </button>
 
           <button
-            disabled={!['arrived', 'diagnosis_started'].includes(booking.status)}
+            type="button"
+            disabled={isUpdatingStatus || !['arrived', 'diagnosis_started'].includes(booking.status)}
             onClick={() => handleUpdateStatus('repair_in_progress', 'Roadside component replacement & repair in progress')}
             className={`p-3 rounded-xl border text-xs font-bold transition-all disabled:cursor-not-allowed ${
               ['in_progress', 'repair_in_progress', 'completed', 'repair_completed', 'payment_completed'].includes(booking.status)
@@ -339,7 +451,8 @@ export const MechanicJobScreen: React.FC<MechanicJobScreenProps> = ({
           </button>
 
           <button
-            disabled={!['arrived', 'diagnosis_started', 'in_progress', 'repair_in_progress'].includes(booking.status)}
+            type="button"
+            disabled={isUpdatingStatus || !['diagnosis_started', 'in_progress', 'repair_in_progress'].includes(booking.status)}
             onClick={() => handleUpdateStatus('repair_completed', 'Roadside repair successfully completed and verified')}
             className={`p-3 rounded-xl border text-xs font-bold transition-all disabled:cursor-not-allowed ${
               ['completed', 'repair_completed', 'payment_completed'].includes(booking.status)
@@ -507,12 +620,31 @@ export const MechanicJobScreen: React.FC<MechanicJobScreenProps> = ({
 
                 <button
                   type="button"
+                  disabled={isSavingNotes}
                   onClick={handleSaveNotesAndLabour}
-                  className="px-5 py-2 rounded-xl bg-[#FFB51B] hover:bg-[#FFD166] font-extrabold text-[#080D1C] text-xs self-end btn-primary-amber"
+                  className="px-5 py-2 rounded-xl bg-[#FFB51B] hover:bg-[#FFD166] disabled:opacity-50 font-extrabold text-[#080D1C] text-xs self-end btn-primary-amber"
                 >
-                  Save Log
+                  {isSavingNotes ? 'Saving...' : 'Save Log'}
                 </button>
               </div>
+              {notesError && (
+                <div className="p-2.5 rounded-xl bg-red-950/70 border border-red-500/50 text-red-200 text-xs flex items-center justify-between gap-2">
+                  <span>{notesError}</span>
+                  <button
+                    type="button"
+                    disabled={isSavingNotes}
+                    onClick={handleSaveNotesAndLabour}
+                    className="px-2.5 py-1 rounded bg-red-500 text-white font-bold text-[11px]"
+                  >
+                    Retry
+                  </button>
+                </div>
+              )}
+              {notesSavedMsg && (
+                <div className="p-2.5 rounded-xl bg-emerald-950/40 border border-emerald-500/40 text-emerald-300 text-xs">
+                  ✓ {notesSavedMsg}
+                </div>
+              )}
             </div>
           </div>
         </div>
@@ -568,11 +700,25 @@ export const MechanicJobScreen: React.FC<MechanicJobScreenProps> = ({
                   required
                 />
               </div>
+              {partError && (
+                <div className="p-2.5 rounded-lg bg-red-950/70 border border-red-500/50 text-red-200 text-[11px] flex items-center justify-between gap-2">
+                  <span>{partError}</span>
+                  <button
+                    type="button"
+                    disabled={isAddingPart}
+                    onClick={submitSparePart}
+                    className="px-2 py-0.5 rounded bg-red-500 text-white font-bold text-[10px]"
+                  >
+                    Retry
+                  </button>
+                </div>
+              )}
               <button
                 type="submit"
-                className="w-full py-2 rounded-lg bg-[#1E2C48] hover:bg-[#2A3E66] text-[#FFD166] font-bold transition-colors"
+                disabled={isAddingPart}
+                className="w-full py-2 rounded-lg bg-[#1E2C48] hover:bg-[#2A3E66] disabled:opacity-50 text-[#FFD166] font-bold transition-colors"
               >
-                Add Part to Bill
+                {isAddingPart ? 'Adding Part...' : 'Add Part to Bill'}
               </button>
             </form>
           </div>
@@ -632,11 +778,25 @@ export const MechanicJobScreen: React.FC<MechanicJobScreenProps> = ({
                   className="w-full px-3 py-1.5 rounded-lg bg-[#111A2E] border border-[#1E2C48] text-[#F1F5F9] font-mono field-input"
                   required
                 />
+                {chargeError && (
+                  <div className="p-2 rounded-lg bg-red-950/70 border border-red-500/50 text-red-200 text-[11px] flex items-center justify-between gap-2">
+                    <span>{chargeError}</span>
+                    <button
+                      type="button"
+                      disabled={isRequestingCharge}
+                      onClick={submitChargeRequest}
+                      className="px-2 py-0.5 rounded bg-red-500 text-white font-bold text-[10px]"
+                    >
+                      Retry
+                    </button>
+                  </div>
+                )}
                 <button
                   type="submit"
-                  className="w-full py-2 rounded-lg bg-[#FFB51B] hover:bg-[#FFD166] font-extrabold text-[#080D1C] btn-primary-amber"
+                  disabled={isRequestingCharge}
+                  className="w-full py-2 rounded-lg bg-[#FFB51B] hover:bg-[#FFD166] disabled:opacity-50 font-extrabold text-[#080D1C] btn-primary-amber"
                 >
-                  Send for Customer Approval
+                  {isRequestingCharge ? 'Sending Request...' : 'Send for Customer Approval'}
                 </button>
               </form>
             )}

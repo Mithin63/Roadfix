@@ -14,11 +14,16 @@ import adminRoutes from './routes/admin';
 import paymentRoutes from './routes/payments';
 import maintenanceRoutes from './routes/maintenance';
 import sosRoutes from './routes/sos';
+import complaintRoutes from './routes/complaints';
 import { db, computeInvoiceTotals } from './services/db';
 import { isDatabaseConnected, connectMongoDB, getDatabaseStatus } from './config/database';
 import { generateToken, assertJwtSecretConfigured } from './middleware/auth';
 import { clearRateLimiter } from './middleware/rateLimit';
-import { calculateRouteAndEta, getGpsFreshnessStatus } from './services/routingService';
+import {
+  calculateRouteAndEta,
+  getGpsFreshnessStatus,
+  validateAddressMatchesCoordinates
+} from './services/routingService';
 
 async function runTests() {
   console.log('====================================================');
@@ -67,6 +72,7 @@ async function runTests() {
   app.use('/api/payments', paymentRoutes);
   app.use('/api/maintenance', maintenanceRoutes);
   app.use('/api/sos', sosRoutes);
+  app.use('/api/complaints', complaintRoutes);
 
   // Mock OSRM routing server for accurate road routing vs outage fallback tests
   const mockOsrmApp = express();
@@ -513,6 +519,27 @@ async function runTests() {
 
     // 10. Equipment Confirmation & Booking State Machine Validation
     console.log('\n▶ [TEST 10] Testing Equipment Checklist & Workflow Transition Validation...');
+    const dispatchWithoutConfirmRes = await fetch(`${baseUrl}/api/bookings/${bookingId}/status`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${mechToken}` },
+      body: JSON.stringify({ status: 'en_route', mechanicLat: 19.0580, mechanicLng: 72.8330 })
+    });
+    const dispatchWithoutConfirmData: any = await dispatchWithoutConfirmRes.json();
+    assert(
+      dispatchWithoutConfirmRes.status === 400 && dispatchWithoutConfirmData.code === 'EQUIPMENT_NOT_CONFIRMED',
+      'Dispatch (en_route) without equipment confirmation is rejected on backend (400 EQUIPMENT_NOT_CONFIRMED)'
+    );
+
+    const incompleteInlineDispatch = await fetch(`${baseUrl}/api/bookings/${bookingId}/status`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${mechToken}` },
+      body: JSON.stringify({ status: 'travelling', confirmedEquipment: ['Hydraulic Jack'] })
+    });
+    assert(
+      incompleteInlineDispatch.status === 400,
+      'Dispatch (travelling) with incomplete inline equipment array is rejected (400)'
+    );
+
     const unconfirmedEquip = await fetch(`${baseUrl}/api/bookings/${bookingId}/confirm-equipment`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${mechToken}` },
@@ -711,10 +738,290 @@ async function runTests() {
     const adminUsersData: any = await adminUsersRes.json();
     assert(adminUsersData.users.every((u: any) => u.password === undefined), 'Admin users endpoint strips password hashes');
 
+    // 13. Phase 2: Address vs Coordinate Validation, Registration Without Fallback GPS, Vehicle & Radius Enforcement
+    console.log('\n▶ [TEST 13] Testing Address-Coordinate Validation, No Fallback GPS & Compatibility/Radius Enforcement...');
+    const mismatchAddrRes = await fetch(`${baseUrl}/api/bookings`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cust2Token}` },
+      body: JSON.stringify({
+        customerLat: 19.0596,
+        customerLng: 72.8295,
+        customerAddress: 'Connaught Place, New Delhi'
+      })
+    });
+    const mismatchAddrData: any = await mismatchAddrRes.json();
+    assert(
+      mismatchAddrRes.status === 400 && mismatchAddrData.code === 'LOCATION_ADDRESS_MISMATCH',
+      'Mismatched address city vs GPS coordinates is rejected with 400 LOCATION_ADDRESS_MISMATCH'
+    );
+
+    const editedPinDriftRes = await validateAddressMatchesCoordinates(
+      'Some edited street address',
+      19.0596,
+      72.8295,
+      { verifiedLat: 28.6139, verifiedLng: 77.2090 }
+    );
+    assert(!editedPinDriftRes.valid, 'Drifted verifiedLat/Lng vs submitted coordinates fails validation cleanly');
+
+    // Registration without GPS omits fallback Mumbai coordinates
+    const noGpsRegEmail = `nogps_${ts}@example.com`;
+    const noGpsRegRes = await fetch(`${baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'No GPS User',
+        email: noGpsRegEmail,
+        phone: '+91 90000 11111',
+        password: 'Password123',
+        role: 'customer'
+      })
+    });
+    const noGpsRegData: any = await noGpsRegRes.json();
+    assert(
+      noGpsRegRes.status === 201 && noGpsRegData.user.lat === undefined && noGpsRegData.user.lng === undefined,
+      'Registration without GPS does NOT inject fallback Mumbai coordinates'
+    );
+
+    // Registration with invalid (0,0) coordinates rejected
+    const zeroGpsRegRes = await fetch(`${baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Bad GPS User',
+        email: `badgps_${ts}@example.com`,
+        phone: '+91 90000 22222',
+        password: 'Password123',
+        role: 'customer',
+        lat: 0,
+        lng: 0
+      })
+    });
+    assert(zeroGpsRegRes.status === 400, 'Registration with (0, 0) fallback coordinates rejected with 400');
+
+    // Incompatible vehicle check (mech-7 only supports bike/scooter -> car should fail with 400 VEHICLE_NOT_SUPPORTED)
+    const incompatibleMechRes = await fetch(`${baseUrl}/api/bookings`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
+      body: JSON.stringify({
+        mechanicId: 'mech-7',
+        vehicleId: createdVehicleId,
+        serviceType: 'flat_tyre',
+        customerLat: 19.1240,
+        customerLng: 72.9000,
+        customerAddress: 'JVLR, Powai, Mumbai'
+      })
+    });
+    const incompatibleMechData: any = await incompatibleMechRes.json();
+    assert(
+      incompatibleMechRes.status === 400 && incompatibleMechData.code === 'VEHICLE_NOT_SUPPORTED',
+      'Booking a bike-only mechanic (mech-7) for a car is rejected with 400 VEHICLE_NOT_SUPPORTED'
+    );
+
+    // Out-of-service-radius check (assignedMechId e.g. mech-3 in Mumbai has 15 km radius; Pune is ~115 km away)
+    const outOfRadiusRes = await fetch(`${baseUrl}/api/bookings`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
+      body: JSON.stringify({
+        mechanicId: assignedMechId,
+        vehicleId: createdVehicleId,
+        serviceType: 'flat_tyre',
+        customerLat: 18.5204,
+        customerLng: 73.8567,
+        customerAddress: 'Shivajinagar, Pune'
+      })
+    });
+    const outOfRadiusData: any = await outOfRadiusRes.json();
+    assert(
+      outOfRadiusRes.status === 400 && outOfRadiusData.code === 'OUTSIDE_SERVICE_RADIUS',
+      'Booking mechanic outside serviceRadiusKm is rejected with 400 OUTSIDE_SERVICE_RADIUS'
+    );
+
+    // 14. Phase 2: Mechanic Privacy (Public Listing vs Active Booking vs Admin)
+    console.log('\n▶ [TEST 14] Testing Mechanic Privacy Controls...');
+    const custListMechRes = await fetch(`${baseUrl}/api/mechanics`, {
+      headers: { Authorization: `Bearer ${cust2Token}` }
+    });
+    const custListMechData: any = await custListMechRes.json();
+    const publicMechSample = custListMechData.mechanics.find((m: any) => m.id === assignedMechId);
+    assert(
+      custListMechRes.status === 200 &&
+        publicMechSample &&
+        publicMechSample.phone === undefined &&
+        publicMechSample.email === undefined &&
+        publicMechSample.lat === undefined &&
+        publicMechSample.lng === undefined &&
+        publicMechSample.profile?.currentLat === undefined &&
+        publicMechSample.profile?.currentLng === undefined &&
+        publicMechSample.profile?.verificationDocs === undefined,
+      'GET /api/mechanics hides phone, email, exact GPS coordinates & docs from customer listings'
+    );
+
+    const noBookingMechDetailRes = await fetch(`${baseUrl}/api/mechanics/${assignedMechId}`, {
+      headers: { Authorization: `Bearer ${cust2Token}` }
+    });
+    const noBookingMechDetail: any = await noBookingMechDetailRes.json();
+    assert(
+      noBookingMechDetailRes.status === 200 &&
+        noBookingMechDetail.mechanic.phone === undefined &&
+        noBookingMechDetail.mechanic.email === undefined &&
+        noBookingMechDetail.mechanic.profile?.currentLat === undefined,
+      'GET /api/mechanics/:id hides phone, email & exact GPS coordinates without an active booking'
+    );
+
+    // Match response must not expose phone
+    assert(topMatch.phone === undefined && topMatch.email === undefined, 'POST /api/mechanics/match does not expose phone or email');
+
+    // Create an active booking for cust2 with assignedMechId (near their current coords) and verify active-only disclosure
+    const assignedProf = db.getMechanicProfile(assignedMechId)!;
+    const activePrivBookingRes = await fetch(`${baseUrl}/api/bookings`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cust2Token}` },
+      body: JSON.stringify({
+        mechanicId: assignedMechId,
+        serviceType: 'battery_dead',
+        customerLat: assignedProf.currentLat,
+        customerLng: assignedProf.currentLng,
+        customerAddress: 'Near Workshop, Mumbai'
+      })
+    });
+    const activePrivBookingData: any = await activePrivBookingRes.json();
+    const activePrivBookingId = activePrivBookingData.booking?.id;
+    assert(activePrivBookingRes.status === 201 && Boolean(activePrivBookingId), 'Active booking created for privacy verification');
+
+    const activeMechDetailRes = await fetch(`${baseUrl}/api/mechanics/${assignedMechId}`, {
+      headers: { Authorization: `Bearer ${cust2Token}` }
+    });
+    const activeMechDetail: any = await activeMechDetailRes.json();
+    assert(
+      activeMechDetailRes.status === 200 &&
+        activeMechDetail.mechanic.hasActiveBooking === true &&
+        Boolean(activeMechDetail.mechanic.phone) &&
+        Number.isFinite(activeMechDetail.mechanic.profile?.currentLat) &&
+        activeMechDetail.mechanic.email === undefined &&
+        activeMechDetail.mechanic.profile?.verificationDocs === undefined,
+      'GET /api/mechanics/:id reveals phone & tracking coords ONLY to customer with active booking (still hides email & docs)'
+    );
+
+    // Admin access to mechanics remains protected & full-featured
+    const adminListMechRes = await fetch(`${baseUrl}/api/mechanics`, {
+      headers: { Authorization: `Bearer ${adminToken}` }
+    });
+    const adminListMechData: any = await adminListMechRes.json();
+    const adminMechSample = adminListMechData.mechanics.find((m: any) => m.id === 'mech-1');
+    assert(
+      adminListMechRes.status === 200 &&
+        Boolean(adminMechSample?.email) &&
+        Boolean(adminMechSample?.phone) &&
+        Boolean(adminMechSample?.profile?.verificationDocs),
+      'Admin retains protected access to mechanic emails, phones & verification docs'
+    );
+
+    // Non-admin still cannot view admin mechanic/complaint lists
+    const custAdminComplRes = await fetch(`${baseUrl}/api/admin/complaints`, {
+      headers: { Authorization: `Bearer ${cust2Token}` }
+    });
+    assert(custAdminComplRes.status === 403, 'Non-admin cannot access /api/admin/complaints (403)');
+
+    // 15. Phase 2: Customer Complaints Creation, Ownership & Admin Resolution
+    console.log('\n▶ [TEST 15] Testing Customer Complaints Ownership & Admin Resolution...');
+    const unauthComplaintRes = await fetch(`${baseUrl}/api/complaints`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ bookingId, category: 'overcharging', description: 'Unauthenticated attempt' })
+    });
+    assert(unauthComplaintRes.status === 401, 'Unauthenticated POST /api/complaints rejected (401)');
+
+    const crossCustComplaintRes = await fetch(`${baseUrl}/api/complaints`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cust2Token}` },
+      body: JSON.stringify({ bookingId, category: 'overcharging', description: 'Filing complaint on someone else booking' })
+    });
+    assert(crossCustComplaintRes.status === 403, 'Customer filing complaint on another customer booking rejected (403)');
+
+    const badCatComplaintRes = await fetch(`${baseUrl}/api/complaints`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
+      body: JSON.stringify({ bookingId, category: 'invalid_category', description: 'Bad category test' })
+    });
+    assert(badCatComplaintRes.status === 400, 'Invalid complaint category rejected (400)');
+
+    const createComplaintRes = await fetch(`${baseUrl}/api/complaints`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
+      body: JSON.stringify({
+        bookingId,
+        category: 'delay',
+        description: 'Mechanic arrived 25 minutes after original estimate.'
+      })
+    });
+    const createComplaintData: any = await createComplaintRes.json();
+    const complaintId = createComplaintData.complaint?.id;
+    assert(
+      createComplaintRes.status === 201 &&
+        Boolean(complaintId) &&
+        createComplaintData.complaint.status === 'open' &&
+        createComplaintData.complaint.category === 'delay' &&
+        Boolean(createComplaintData.complaint.createdAt),
+      'Customer complaint created cleanly with category, bookingId, description & submission date'
+    );
+
+    const cust1ComplaintsRes = await fetch(`${baseUrl}/api/complaints`, {
+      headers: { Authorization: `Bearer ${authToken}` }
+    });
+    const cust1ComplaintsData: any = await cust1ComplaintsRes.json();
+    assert(
+      cust1ComplaintsRes.status === 200 &&
+        cust1ComplaintsData.complaints.some((c: any) => c.id === complaintId),
+      'Customer GET /api/complaints lists their submitted complaint'
+    );
+
+    const cust2ComplaintsRes = await fetch(`${baseUrl}/api/complaints`, {
+      headers: { Authorization: `Bearer ${cust2Token}` }
+    });
+    const cust2ComplaintsData: any = await cust2ComplaintsRes.json();
+    assert(
+      cust2ComplaintsRes.status === 200 &&
+        !cust2ComplaintsData.complaints.some((c: any) => c.id === complaintId),
+      'Other customer GET /api/complaints does NOT leak owner complaint'
+    );
+
+    const nonAdminResolveRes = await fetch(`${baseUrl}/api/complaints/${complaintId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
+      body: JSON.stringify({ status: 'resolved', resolutionNote: 'Self resolve exploit' })
+    });
+    assert(nonAdminResolveRes.status === 403, 'Non-admin cannot update complaint resolution status (403)');
+
+    const adminResolveRes = await fetch(`${baseUrl}/api/admin/complaints/${complaintId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
+      body: JSON.stringify({
+        status: 'resolved',
+        resolutionNote: 'Verified delay due to traffic; issued ₹100 goodwill credit.'
+      })
+    });
+    const adminResolveData: any = await adminResolveRes.json();
+    assert(
+      adminResolveRes.status === 200 &&
+        adminResolveData.complaint.status === 'resolved' &&
+        adminResolveData.complaint.resolutionNote.includes('₹100 goodwill credit'),
+      'Admin updated complaint status to resolved with resolution note'
+    );
+
+    // Test invalid workflow stage skip: requested -> completed directly on activePrivBookingId
+    const skipStageRes = await fetch(`${baseUrl}/api/bookings/${activePrivBookingId}/status`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${mechToken}` },
+      body: JSON.stringify({ status: 'completed' })
+    });
+    assert(skipStageRes.status === 400, 'Skipping workflow stages (requested -> completed) rejected with 400');
+
     // Simulate full server restart by clearing memory & reloading from disk
     db.reloadFromDisk();
     const persistedBooking = db.getBooking(bookingId);
+    const persistedComplaint = db.getComplaintById(complaintId);
     assert(Boolean(persistedBooking) && persistedBooking?.status === 'payment_completed' && persistedBooking?.timeline.length >= 6, 'Booking & full timeline survive simulated server restart');
+    assert(Boolean(persistedComplaint) && persistedComplaint?.status === 'resolved', 'Complaint & admin resolution survive simulated server restart');
 
     console.log('\n====================================================');
     console.log(`📊 TEST RESULTS: ${passed} PASSED, ${failed} FAILED`);

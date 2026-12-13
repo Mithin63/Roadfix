@@ -42,6 +42,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
   const [isProcessing, setIsProcessing] = useState(false);
   const [paymentSuccess, setPaymentSuccess] = useState(false);
   const [paymentError, setPaymentError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   useEffect(() => {
     if (isOpen) {
@@ -54,24 +55,30 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
     };
   }, [isOpen]);
 
+  const loadBillingDetails = () => {
+    if (!bookingId) return;
+    setLoading(true);
+    setPaymentSuccess(false);
+    setPaymentError(null);
+    setLoadError(null);
+    setInvoice(null);
+    api.getBooking(bookingId)
+      .then(res => {
+        setBooking(res.booking);
+        if (res.invoice) setInvoice(res.invoice);
+        if (res.booking.status === 'payment_completed') {
+          setPaymentSuccess(true);
+        }
+      })
+      .catch((err: any) => {
+        setLoadError(err?.message || 'Unable to load booking billing details.');
+      })
+      .finally(() => setLoading(false));
+  };
+
   useEffect(() => {
     if (bookingId && isOpen) {
-      setLoading(true);
-      setPaymentSuccess(false);
-      setPaymentError(null);
-      setInvoice(null);
-      api.getBooking(bookingId)
-        .then(res => {
-          setBooking(res.booking);
-          if (res.invoice) setInvoice(res.invoice);
-          if (res.booking.status === 'payment_completed') {
-            setPaymentSuccess(true);
-          }
-        })
-        .catch((err: any) => {
-          setPaymentError(err?.message || 'Unable to load booking billing details.');
-        })
-        .finally(() => setLoading(false));
+      loadBillingDetails();
     }
   }, [bookingId, isOpen]);
 
@@ -82,7 +89,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
   const payableTotal = subtotalAmount + gstAmount;
 
   const handlePay = async () => {
-    if (!booking || !user) return;
+    if (isProcessing || !booking || !user) return;
     setIsProcessing(true);
     setPaymentError(null);
 
@@ -151,6 +158,19 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
         <div className="p-5 sm:p-6 overflow-y-auto space-y-6 flex-1 text-left">
           {loading ? (
             <div className="py-16 text-center text-xs text-[#94A3B8]">Loading invoice details...</div>
+          ) : loadError ? (
+            <div className="p-5 rounded-2xl bg-red-950/70 border border-red-500/50 text-red-200 text-xs space-y-3 text-center">
+              <AlertCircle className="w-8 h-8 text-red-400 mx-auto" />
+              <div className="font-bold text-sm">Could not load billing summary</div>
+              <p>{loadError}</p>
+              <button
+                type="button"
+                onClick={loadBillingDetails}
+                className="px-4 py-2 rounded-xl bg-red-500 hover:bg-red-400 text-white font-bold text-xs"
+              >
+                Retry Loading
+              </button>
+            </div>
           ) : paymentSuccess && invoice ? (
             /* DIGITAL INVOICE RECEIPT VIEW */
             <div className="space-y-5 animate-in fade-in" id="printable-invoice">
@@ -300,9 +320,19 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
               </div>
 
               {paymentError && (
-                <div className="p-3 rounded-xl bg-red-950/70 border border-red-500/50 text-red-200 text-xs flex items-center gap-2">
-                  <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />
-                  <span>{paymentError}</span>
+                <div className="p-3 rounded-xl bg-red-950/70 border border-red-500/50 text-red-200 text-xs flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />
+                    <span>{paymentError}</span>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={isProcessing}
+                    onClick={handlePay}
+                    className="px-3 py-1 rounded-lg bg-red-500 hover:bg-red-400 text-white font-bold text-[11px] shrink-0"
+                  >
+                    Retry
+                  </button>
                 </div>
               )}
 

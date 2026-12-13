@@ -18,6 +18,7 @@ import maintenanceRoutes from './routes/maintenance';
 import sosRoutes from './routes/sos';
 import adminRoutes from './routes/admin';
 import notificationRoutes from './routes/notifications';
+import complaintRoutes from './routes/complaints';
 
 dotenv.config();
 
@@ -69,6 +70,7 @@ app.use('/api/maintenance', maintenanceRoutes);
 app.use('/api/sos', sosRoutes);
 app.use('/api/admin', adminRoutes);
 app.use('/api/notifications', notificationRoutes);
+app.use('/api/complaints', complaintRoutes);
 
 // Health check & database connection status (truthful persistence reporting)
 app.get('/api/health', (_req, res) => {

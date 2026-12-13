@@ -8,8 +8,8 @@ export interface User {
   role: UserRole;
   avatar: string;
   address?: string;
-  lat: number;
-  lng: number;
+  lat?: number;
+  lng?: number;
   createdAt: string;
   isBlocked: boolean;
   profile?: MechanicProfile;
@@ -35,8 +35,8 @@ export interface MechanicProfile {
   serviceRadiusKm: number;
   hourlyRate: number;
   baseServiceFee: number;
-  currentLat: number;
-  currentLng: number;
+  currentLat?: number;
+  currentLng?: number;
   lastLocationUpdatedAt?: string;
   locationAccuracyMeters?: number;
   gpsStatus?: 'live' | 'stale' | 'disconnected';
@@ -266,6 +266,14 @@ export interface Review {
   createdAt: string;
 }
 
+export type ComplaintCategory =
+  | 'overcharging'
+  | 'delay'
+  | 'bad_behaviour'
+  | 'poor_repair'
+  | 'safety_concern'
+  | 'other';
+
 export interface Complaint {
   id: string;
   bookingId: string;
@@ -273,10 +281,14 @@ export interface Complaint {
   customerName: string;
   mechanicId: string;
   mechanicName: string;
-  reason: string;
+  category?: ComplaintCategory;
+  issueType?: ComplaintCategory;
+  reason?: string;
   description: string;
   status: 'open' | 'investigating' | 'resolved' | 'dismissed';
   createdAt: string;
+  updatedAt?: string;
+  resolvedAt?: string;
   resolutionNote?: string;
 }
 
@@ -327,7 +339,7 @@ export interface EmergencyContact {
 export interface MechanicMatchResult {
   mechanicId: string;
   name: string;
-  phone: string;
+  phone?: string;
   avatar: string;
   workshopName: string;
   experienceYears: number;

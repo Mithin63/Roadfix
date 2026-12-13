@@ -339,6 +339,20 @@ export const api = {
       body: JSON.stringify(updates)
     }),
 
+  // Complaints
+  getMyComplaints: () =>
+    fetchJson<{ success: boolean; complaints: Complaint[] }>('/complaints'),
+  submitComplaint: (payload: {
+    bookingId: string;
+    category: string;
+    description: string;
+    reason?: string;
+  }) =>
+    fetchJson<{ success: boolean; complaint: Complaint }>('/complaints', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    }),
+
   // Notifications
   getNotifications: (userId?: string) =>
     fetchJson<{ success: boolean; notifications: Notification[]; unreadCount: number }>(

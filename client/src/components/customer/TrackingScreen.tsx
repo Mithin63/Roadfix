@@ -4,6 +4,7 @@ import { api } from '../../services/api';
 import { Booking, BookingStatus } from '../../types';
 import { MapLeaflet } from '../common/MapLeaflet';
 import { formatRelativeTime } from '../../utils/geo';
+import { ComplaintModal } from './ComplaintModal';
 import {
   Navigation,
   PhoneCall,
@@ -50,6 +51,8 @@ export const TrackingScreen: React.FC<TrackingScreenProps> = ({
   const [showCancelModal, setShowCancelModal] = useState(false);
   const [cancelReason, setCancelReason] = useState('Vehicle started / problem resolved on my own');
   const [isCancelling, setIsCancelling] = useState(false);
+  const [showComplaintModal, setShowComplaintModal] = useState(false);
+  const [complaintFeedback, setComplaintFeedback] = useState<string | null>(null);
 
   // Canonical 6-milestone forward progression timeline (Cancelled displayed via status alert banner)
   const statusSteps = [
@@ -329,8 +332,24 @@ export const TrackingScreen: React.FC<TrackingScreenProps> = ({
             {copiedLink ? <Check className="w-3.5 h-3.5 text-[#10B981] light:text-[#047857]" /> : <Share2 className="w-3.5 h-3.5" />}
             <span>{copiedLink ? 'Link Copied!' : 'Share Trip'}</span>
           </button>
+
+          <button
+            type="button"
+            onClick={() => setShowComplaintModal(true)}
+            className="btn-auto px-3.5 py-2 rounded-xl bg-red-500/15 hover:bg-red-500/25 text-red-400 border border-red-500/30 text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer"
+          >
+            <AlertTriangle className="w-3.5 h-3.5" />
+            <span>Complaint</span>
+          </button>
         </div>
       </div>
+
+      {complaintFeedback && (
+        <div className="p-3 rounded-2xl bg-emerald-500/15 border border-emerald-500/40 text-emerald-200 text-xs flex items-center justify-between gap-2">
+          <span>✓ {complaintFeedback}</span>
+          <button type="button" onClick={() => setComplaintFeedback(null)} className="text-emerald-300 font-bold">✕</button>
+        </div>
+      )}
 
       {/* ADDITIONAL CHARGE APPROVAL ALERT (Section 10) */}
       {pendingCharges && pendingCharges.length > 0 && (
@@ -701,6 +720,16 @@ export const TrackingScreen: React.FC<TrackingScreenProps> = ({
           </div>
         </div>
       )}
+
+      <ComplaintModal
+        bookingId={booking.id}
+        mechanicName={booking.mechanicName}
+        isOpen={showComplaintModal}
+        onClose={() => setShowComplaintModal(false)}
+        onComplaintSubmitted={(comp) => {
+          setComplaintFeedback(`Complaint ${comp.id} submitted (${comp.status}). Track resolution status in Repair History.`);
+        }}
+      />
     </div>
   );
 };

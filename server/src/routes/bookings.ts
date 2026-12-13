@@ -2,6 +2,7 @@ import { Router, Response } from 'express';
 import {
   db,
   DatabasePersistenceError,
+  calculateDistanceKm,
   isValidBookingStatus,
   isValidStatusTransition
 } from '../services/db';
@@ -16,6 +17,7 @@ import {
 import { authenticateToken, AuthenticatedRequest } from '../middleware/auth';
 import {
   validateCoordinates,
+  validateAddressMatchesCoordinates,
   calculateRouteAndEta,
   getGpsFreshnessStatus
 } from '../services/routingService';
@@ -157,6 +159,8 @@ router.post('/', authenticateToken, async (req: AuthenticatedRequest, res: Respo
     customerLat,
     customerLng,
     customerAddress,
+    verifiedLat,
+    verifiedLng,
     locationAccuracyMeters,
     locationSource,
     locationUpdatedAt,
@@ -190,6 +194,20 @@ router.post('/', authenticateToken, async (req: AuthenticatedRequest, res: Respo
     return res.status(400).json({
       success: false,
       message: 'Customer breakdown address or pinned location label is required.'
+    });
+  }
+
+  const addrCoordCheck = await validateAddressMatchesCoordinates(
+    resolvedAddress,
+    resolvedLat,
+    resolvedLng,
+    { verifiedLat, verifiedLng }
+  );
+  if (!addrCoordCheck.valid) {
+    return res.status(400).json({
+      success: false,
+      code: 'LOCATION_ADDRESS_MISMATCH',
+      message: addrCoordCheck.error || 'Submitted address and GPS coordinates do not match.'
     });
   }
 
@@ -285,6 +303,30 @@ router.post('/', authenticateToken, async (req: AuthenticatedRequest, res: Respo
         success: false,
         code: 'MECHANIC_BUSY',
         message: `Mechanic ${requestedMech.name} is already assigned to another active breakdown (${busyJob.id}). Please select another available mechanic.`
+      });
+    }
+    if (!requestedProf.supportedVehicleTypes.includes(vehicle.type)) {
+      return res.status(400).json({
+        success: false,
+        code: 'VEHICLE_NOT_SUPPORTED',
+        message: `Mechanic ${requestedMech.name} does not service '${vehicle.type}' vehicles (supported: ${requestedProf.supportedVehicleTypes.join(', ')}).`
+      });
+    }
+    const preCheckCoords = validateCoordinates(requestedProf.currentLat, requestedProf.currentLng);
+    if (!preCheckCoords.valid) {
+      return res.status(422).json({
+        success: false,
+        code: 'INVALID_MECHANIC_COORDINATES',
+        message: 'Selected mechanic does not have valid GPS coordinates configured.'
+      });
+    }
+    const straightKm = calculateDistanceKm(preCheckCoords.lat!, preCheckCoords.lng!, resolvedLat, resolvedLng);
+    const effectiveRadius = requestedProf.serviceRadiusKm || 15;
+    if (straightKm > effectiveRadius) {
+      return res.status(400).json({
+        success: false,
+        code: 'OUTSIDE_SERVICE_RADIUS',
+        message: `Selected mechanic ${requestedMech.name} is ${straightKm} km away, which exceeds their ${effectiveRadius} km service radius.`
       });
     }
   } else {
@@ -557,33 +599,44 @@ const handleStatusUpdate = async (req: AuthenticatedRequest, res: Response) => {
     }
   }
 
-  // Handle optional equipment confirmation payload before dispatch
-  if ((status === 'en_route' || status === 'travelling') && equipmentConfirmed === false) {
+  // Enforce equipmentConfirmed === true before dispatch (never trust frontend-only checks)
+  let isEquipmentConfirmed = booking.equipmentConfirmed === true;
+
+  if (Array.isArray(confirmedEquipment) && equipmentConfirmed !== false) {
+    const now = new Date().toISOString();
+    const baseList = booking.equipmentChecklist || [];
+    const confirmedSet = new Set(confirmedEquipment.map((s: string) => String(s).toLowerCase()));
+    const updatedChecklist = baseList.map(item => {
+      const checked = confirmedSet.has(item.name.toLowerCase());
+      return {
+        ...item,
+        confirmed: checked,
+        confirmedAt: checked ? now : item.confirmedAt
+      };
+    });
+    const unconfirmed = updatedChecklist.filter(item => !item.confirmed).map(item => item.name);
+    if (equipmentConfirmed === true && (unconfirmed.length === 0 || req.body.acknowledgeMissing === true)) {
+      try {
+        await db.updateBooking(id, {
+          equipmentChecklist: updatedChecklist,
+          equipmentConfirmed: true,
+          equipmentConfirmedAt: now,
+          missingEquipment: unconfirmed
+        });
+        isEquipmentConfirmed = true;
+      } catch (err: any) {
+        const statusCode = err instanceof DatabasePersistenceError ? err.statusCode : 500;
+        return res.status(statusCode).json({ success: false, message: err?.message || 'Failed to persist equipment update.' });
+      }
+    }
+  }
+
+  if ((status === 'en_route' || status === 'travelling') && !isEquipmentConfirmed) {
     return res.status(400).json({
       success: false,
       code: 'EQUIPMENT_NOT_CONFIRMED',
-      message: 'Please confirm required equipment checklist before dispatching.'
+      message: 'Equipment checklist must be confirmed (equipmentConfirmed === true) before dispatching.'
     });
-  }
-
-  if (Array.isArray(confirmedEquipment)) {
-    const now = new Date().toISOString();
-    const confirmedSet = new Set(confirmedEquipment.map((s: string) => s.toLowerCase()));
-    const updatedChecklist = (booking.equipmentChecklist || []).map(item => ({
-      ...item,
-      confirmed: confirmedSet.has(item.name.toLowerCase()),
-      confirmedAt: confirmedSet.has(item.name.toLowerCase()) ? now : item.confirmedAt
-    }));
-    try {
-      await db.updateBooking(id, {
-        equipmentChecklist: updatedChecklist,
-        equipmentConfirmed: true,
-        equipmentConfirmedAt: now
-      });
-    } catch (err: any) {
-      const statusCode = err instanceof DatabasePersistenceError ? err.statusCode : 500;
-      return res.status(statusCode).json({ success: false, message: err?.message || 'Failed to persist equipment update.' });
-    }
   }
 
   // Validate mechanic coordinates if supplied

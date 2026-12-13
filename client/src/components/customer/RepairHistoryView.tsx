@@ -1,7 +1,8 @@
 import React, { useState, useEffect } from 'react';
 import { useAuth } from '../../context/AuthContext';
 import { api } from '../../services/api';
-import { Booking } from '../../types';
+import { Booking, Complaint } from '../../types';
+import { ComplaintModal } from './ComplaintModal';
 import {
   Clock,
   Car,
@@ -11,7 +12,9 @@ import {
   Wrench,
   CheckCircle2,
   Calendar,
-  DollarSign
+  DollarSign,
+  AlertTriangle,
+  AlertCircle
 } from 'lucide-react';
 
 interface RepairHistoryViewProps {
@@ -27,21 +30,36 @@ export const RepairHistoryView: React.FC<RepairHistoryViewProps> = ({
 }) => {
   const { user } = useAuth();
   const [bookings, setBookings] = useState<Booking[]>([]);
+  const [complaints, setComplaints] = useState<Complaint[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [selectedRecord, setSelectedRecord] = useState<Booking | null>(null);
+  const [complaintBooking, setComplaintBooking] = useState<Booking | null>(null);
+
+  const loadHistory = async () => {
+    if (!user) return;
+    setLoading(true);
+    setLoadError(null);
+    try {
+      const [bookingsRes, complaintsRes] = await Promise.all([
+        api.getBookings({ customerId: user.id }),
+        api.getMyComplaints()
+      ]);
+      const list = bookingsRes.bookings || [];
+      setBookings(list);
+      setComplaints(complaintsRes.complaints || []);
+      if (list.length > 0 && !selectedRecord) {
+        setSelectedRecord(list[0]);
+      }
+    } catch (err: any) {
+      setLoadError(err?.message || 'Unable to load repair history and complaints.');
+    } finally {
+      setLoading(false);
+    }
+  };
 
   useEffect(() => {
-    if (user) {
-      setLoading(true);
-      api.getBookings({ customerId: user.id })
-        .then(res => {
-          setBookings(res.bookings || []);
-          if (res.bookings && res.bookings.length > 0) {
-            setSelectedRecord(res.bookings[0]);
-          }
-        })
-        .finally(() => setLoading(false));
-    }
+    loadHistory();
   }, [user]);
 
   return (
@@ -62,6 +80,22 @@ export const RepairHistoryView: React.FC<RepairHistoryViewProps> = ({
         <h2 className="text-xl sm:text-2xl font-black text-slate-100 font-heading tracking-tight">Roadside Repair History</h2>
         <p className="text-xs text-slate-400">Complete record of roadside assistance incidents, digital invoices, and technician ratings</p>
       </div>
+
+      {loadError && (
+        <div className="p-4 rounded-2xl bg-red-950/60 border border-red-500/40 text-red-200 text-xs flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />
+            <span>{loadError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={loadHistory}
+            className="px-3 py-1.5 rounded-lg bg-red-500 text-white font-bold text-[11px] shrink-0"
+          >
+            Retry
+          </button>
+        </div>
+      )}
 
       {loading ? (
         <div className="py-16 text-center text-xs text-slate-400 font-medium">Loading repair records telemetry...</div>
@@ -152,6 +186,14 @@ export const RepairHistoryView: React.FC<RepairHistoryViewProps> = ({
                         Rate
                       </button>
                     )}
+                    <button
+                      type="button"
+                      onClick={() => setComplaintBooking(selectedRecord)}
+                      className="px-3.5 py-2 rounded-xl bg-red-500/15 hover:bg-red-500/25 text-xs font-bold text-red-400 border border-red-500/30 flex items-center gap-1.5 transition-all active:scale-95"
+                    >
+                      <AlertTriangle className="w-3.5 h-3.5" />
+                      File Complaint
+                    </button>
                   </div>
                 </div>
 
@@ -251,6 +293,73 @@ export const RepairHistoryView: React.FC<RepairHistoryViewProps> = ({
           </div>
         </div>
       )}
+
+      {/* Submitted Complaints & Resolution Status */}
+      <div className="p-6 rounded-3xl bg-[#111A2E] border border-[#1E2C48] space-y-4 shadow-xl">
+        <div className="flex items-center justify-between gap-2">
+          <div>
+            <h3 className="text-base font-extrabold text-slate-100 font-heading flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 text-amber-400" />
+              <span>Submitted Complaints & Resolution Status</span>
+            </h3>
+            <p className="text-xs text-slate-400">
+              Track your service complaints, category, submission date, and administrator resolution notes.
+            </p>
+          </div>
+          <span className="text-xs font-mono text-slate-400">{complaints.length} total</span>
+        </div>
+
+        {complaints.length === 0 ? (
+          <div className="p-6 rounded-2xl bg-[#080D1C] border border-[#1E2C48] text-center text-xs text-slate-400">
+            No complaints submitted. Select any booking above and click &ldquo;File Complaint&rdquo; if you need support.
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+            {complaints.map((c) => (
+              <div key={c.id} className="p-4 rounded-2xl bg-[#080D1C] border border-[#1E2C48] space-y-2 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="font-mono font-bold text-[#FFB51B]">{c.bookingId}</span>
+                    <span className="px-2 py-0.5 rounded bg-slate-800 text-slate-300 text-[10px] font-bold uppercase">
+                      {(c.category || c.issueType || c.reason || 'other').replace(/_/g, ' ')}
+                    </span>
+                  </div>
+                  <span className={`text-[10px] font-bold px-2 py-0.5 rounded uppercase border ${
+                    c.status === 'resolved'
+                      ? 'bg-[#10B981]/20 text-[#10B981] border-[#10B981]/30'
+                      : c.status === 'investigating'
+                      ? 'bg-amber-500/20 text-amber-300 border-amber-500/30'
+                      : c.status === 'dismissed'
+                      ? 'bg-slate-700/40 text-slate-400 border-slate-600'
+                      : 'bg-red-500/20 text-red-400 border-red-500/30'
+                  }`}>
+                    {c.status}
+                  </span>
+                </div>
+                <p className="text-slate-200">&ldquo;{c.description}&rdquo;</p>
+                <div className="text-[11px] text-slate-400 font-mono">
+                  Submitted: {new Date(c.createdAt).toLocaleString()} • Mechanic: {c.mechanicName}
+                </div>
+                {c.resolutionNote && (
+                  <div className="p-2.5 rounded-xl bg-emerald-950/30 border border-emerald-500/30 text-emerald-200 text-[11px]">
+                    <strong>Admin Note:</strong> {c.resolutionNote}
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      <ComplaintModal
+        bookingId={complaintBooking?.id || ''}
+        mechanicName={complaintBooking?.mechanicName}
+        isOpen={Boolean(complaintBooking)}
+        onClose={() => setComplaintBooking(null)}
+        onComplaintSubmitted={(comp) => {
+          setComplaints(prev => [comp, ...prev]);
+        }}
+      />
     </div>
   );
 };

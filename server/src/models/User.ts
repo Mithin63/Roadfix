@@ -10,8 +10,8 @@ export interface IUser {
   role: UserRole;
   avatar: string;
   address?: string;
-  lat: number;
-  lng: number;
+  lat?: number;
+  lng?: number;
   isBlocked: boolean;
   createdAt: string;
 }
@@ -25,9 +25,9 @@ const UserSchema = new Schema<IUser>(
     phone: { type: String, required: true, trim: true },
     role: { type: String, enum: ['customer', 'mechanic', 'admin'], default: 'customer' },
     avatar: { type: String, default: '' },
-    address: { type: String, default: 'Mumbai, Maharashtra' },
-    lat: { type: Number, default: 19.0760 },
-    lng: { type: Number, default: 72.8777 },
+    address: { type: String, default: 'Location pending verification' },
+    lat: { type: Number },
+    lng: { type: Number },
     isBlocked: { type: Boolean, default: false },
     createdAt: { type: String, default: () => new Date().toISOString() }
   },

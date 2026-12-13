@@ -36,7 +36,11 @@ export const MechanicDashboard: React.FC<MechanicDashboardProps> = ({
   const [completedJobs, setCompletedJobs] = useState<Booking[]>([]);
   const [reviews, setReviews] = useState<any[]>([]);
   const [loading, setLoading] = useState(false);
+  const [dashboardError, setDashboardError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [lastRetryAction, setLastRetryAction] = useState<(() => void) | null>(null);
+  const [isTogglingOnline, setIsTogglingOnline] = useState(false);
+  const [processingBookingId, setProcessingBookingId] = useState<string | null>(null);
   const [gpsStatus, setGpsStatus] = useState<'idle' | 'detecting' | 'granted' | 'denied' | 'unavailable'>('idle');
 
   const syncLocation = () => {
@@ -76,6 +80,7 @@ export const MechanicDashboard: React.FC<MechanicDashboardProps> = ({
     if (!user) return;
     try {
       setLoading(true);
+      setDashboardError(null);
       const [mechRes, bookingsRes, reviewsRes] = await Promise.all([
         api.getMechanic(user.id),
         api.getBookings({ mechanicId: user.id }),
@@ -95,8 +100,8 @@ export const MechanicDashboard: React.FC<MechanicDashboardProps> = ({
       setRequests(incoming);
       setActiveJob(active || null);
       setCompletedJobs(completed);
-    } catch (err) {
-      console.error(err);
+    } catch (err: any) {
+      setDashboardError(err?.message || 'Unable to sync incoming mechanic requests. Please check your connection.');
     } finally {
       setLoading(false);
     }
@@ -110,7 +115,10 @@ export const MechanicDashboard: React.FC<MechanicDashboardProps> = ({
   }, [user]);
 
   const handleToggleOnline = async () => {
-    if (!user || !profile) return;
+    if (!user || !profile || isTogglingOnline) return;
+    setIsTogglingOnline(true);
+    setActionError(null);
+    setLastRetryAction(null);
     const newStatus = !profile.isOnline;
     let lat = profile.currentLat;
     let lng = profile.currentLng;
@@ -127,19 +135,31 @@ export const MechanicDashboard: React.FC<MechanicDashboardProps> = ({
       }
     }
     try {
-      await api.updateMechanicStatus(user.id, newStatus, lat, lng);
+      const validCoords = typeof lat === 'number' && typeof lng === 'number' && Number.isFinite(lat) && Number.isFinite(lng) && (lat !== 0 || lng !== 0);
+      await api.updateMechanicStatus(
+        user.id,
+        newStatus,
+        validCoords ? lat : undefined,
+        validCoords ? lng : undefined
+      );
       setProfile({ ...profile, isOnline: newStatus, currentLat: lat, currentLng: lng });
-    } catch (err) {
-      console.error(err);
+    } catch (err: any) {
+      setActionError(err?.message || 'Failed to update online status. Check your connection.');
+      setLastRetryAction(() => () => handleToggleOnline());
+    } finally {
+      setIsTogglingOnline(false);
     }
   };
 
   const handleAcceptRequest = async (bookingId: string) => {
+    if (processingBookingId) return;
     setActionError(null);
+    setLastRetryAction(null);
     if (activeJob) {
       setActionError(`Finish active job ${activeJob.id} before accepting another request.`);
       return;
     }
+    setProcessingBookingId(bookingId);
     try {
       let lat: number | undefined = undefined;
       let lng: number | undefined = undefined;
@@ -156,19 +176,29 @@ export const MechanicDashboard: React.FC<MechanicDashboardProps> = ({
         }
       }
       await api.updateBookingStatus(bookingId, 'accepted', 'Mechanic accepted service request', lat, lng);
-      fetchMechanicData();
+      await fetchMechanicData();
       onOpenJobScreen(bookingId);
     } catch (err: any) {
-      setActionError(err?.message || 'Unable to accept booking.');
+      setActionError(err?.message || 'Unable to accept booking. Please retry.');
+      setLastRetryAction(() => () => handleAcceptRequest(bookingId));
+    } finally {
+      setProcessingBookingId(null);
     }
   };
 
   const handleRejectRequest = async (bookingId: string) => {
+    if (processingBookingId) return;
+    setActionError(null);
+    setLastRetryAction(null);
+    setProcessingBookingId(bookingId);
     try {
       await api.updateBookingStatus(bookingId, 'cancelled', 'Mechanic is occupied with another repair');
-      fetchMechanicData();
-    } catch (err) {
-      console.error(err);
+      await fetchMechanicData();
+    } catch (err: any) {
+      setActionError(err?.message || 'Unable to decline booking. Please retry.');
+      setLastRetryAction(() => () => handleRejectRequest(bookingId));
+    } finally {
+      setProcessingBookingId(null);
     }
   };
 
@@ -230,8 +260,10 @@ export const MechanicDashboard: React.FC<MechanicDashboardProps> = ({
             </div>
           </div>
           <button
+            type="button"
+            disabled={isTogglingOnline}
             onClick={handleToggleOnline}
-            className={`p-1.5 rounded-xl transition-colors ${
+            className={`p-1.5 rounded-xl transition-colors disabled:opacity-50 ${
               profile?.isOnline ? 'text-[#10B981]' : 'text-slate-600'
             }`}
           >
@@ -243,6 +275,23 @@ export const MechanicDashboard: React.FC<MechanicDashboardProps> = ({
           </button>
         </div>
       </div>
+
+      {dashboardError && (
+        <div className="p-4 rounded-2xl bg-red-950/70 border border-red-500/50 text-red-200 text-xs flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />
+            <span>{dashboardError}</span>
+          </div>
+          <button
+            type="button"
+            disabled={loading}
+            onClick={fetchMechanicData}
+            className="px-3.5 py-1.5 rounded-xl bg-red-500 hover:bg-red-400 disabled:opacity-50 text-white font-bold text-xs shrink-0"
+          >
+            {loading ? 'Retrying...' : 'Retry'}
+          </button>
+        </div>
+      )}
 
       {/* METRICS COUNTER CARDS */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
@@ -334,9 +383,20 @@ export const MechanicDashboard: React.FC<MechanicDashboardProps> = ({
         </div>
 
         {actionError && (
-          <div className="p-3 rounded-xl bg-red-500/15 border border-red-500/40 text-red-200 text-xs flex items-center gap-2">
-            <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />
-            <span>{actionError}</span>
+          <div className="p-3 rounded-xl bg-red-500/15 border border-red-500/40 text-red-200 text-xs flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />
+              <span>{actionError}</span>
+            </div>
+            {lastRetryAction && (
+              <button
+                type="button"
+                onClick={lastRetryAction}
+                className="px-3 py-1 rounded-lg bg-red-500 hover:bg-red-400 text-white font-bold text-[11px] shrink-0"
+              >
+                Retry
+              </button>
+            )}
           </div>
         )}
 
@@ -416,17 +476,20 @@ export const MechanicDashboard: React.FC<MechanicDashboardProps> = ({
                 {/* Action Buttons */}
                 <div className="grid grid-cols-2 gap-2 pt-1">
                   <button
+                    type="button"
+                    disabled={processingBookingId === req.id}
                     onClick={() => handleRejectRequest(req.id)}
-                    className="py-2.5 rounded-xl bg-[#1E2C48] hover:bg-[#2A3E66] text-[#94A3B8] hover:text-[#F1F5F9] font-bold text-xs transition-colors"
+                    className="py-2.5 rounded-xl bg-[#1E2C48] hover:bg-[#2A3E66] disabled:opacity-50 text-[#94A3B8] hover:text-[#F1F5F9] font-bold text-xs transition-colors"
                   >
-                    Decline
+                    {processingBookingId === req.id ? 'Processing...' : 'Decline'}
                   </button>
                   <button
-                    disabled={Boolean(activeJob)}
+                    type="button"
+                    disabled={Boolean(activeJob) || processingBookingId === req.id}
                     onClick={() => handleAcceptRequest(req.id)}
                     className="py-2.5 rounded-xl bg-[#FFB51B] hover:bg-[#FFD166] disabled:opacity-40 disabled:cursor-not-allowed text-[#080D1C] font-extrabold text-xs shadow-md shadow-[#FFB51B]/20 btn-primary-amber transition-colors"
                   >
-                    {activeJob ? 'Finish Active Job First' : 'Accept & Dispatch'}
+                    {activeJob ? 'Finish Active Job First' : processingBookingId === req.id ? 'Accepting...' : 'Accept & Dispatch'}
                   </button>
                 </div>
               </div>

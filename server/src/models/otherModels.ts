@@ -95,23 +95,27 @@ export interface IComplaintDocument extends Document {
   mechanicId: string;
   mechanicName: string;
   bookingId: string;
+  category?: 'overcharging' | 'delay' | 'bad_behaviour' | 'poor_repair' | 'safety_concern' | 'other';
   reason?: string;
-  issueType?: 'overcharging' | 'delay' | 'bad_behaviour' | 'poor_repair' | 'other';
+  issueType?: 'overcharging' | 'delay' | 'bad_behaviour' | 'poor_repair' | 'safety_concern' | 'other';
   description: string;
   status: 'open' | 'investigating' | 'resolved' | 'dismissed' | 'pending' | 'under_investigation' | 'refunded' | 'rejected';
   resolutionNote?: string;
   createdAt: string;
+  updatedAt?: string;
+  resolvedAt?: string;
 }
 
 const ComplaintSchema = new Schema<IComplaintDocument>({
   id: { type: String, required: true, unique: true, index: true },
-  customerId: { type: String, required: true },
+  customerId: { type: String, required: true, index: true },
   customerName: { type: String, required: true },
   mechanicId: { type: String, required: true },
   mechanicName: { type: String, required: true },
-  bookingId: { type: String, required: true },
+  bookingId: { type: String, required: true, index: true },
+  category: { type: String, enum: ['overcharging', 'delay', 'bad_behaviour', 'poor_repair', 'safety_concern', 'other'], default: 'other' },
   reason: { type: String },
-  issueType: { type: String, enum: ['overcharging', 'delay', 'bad_behaviour', 'poor_repair', 'other'], default: 'other' },
+  issueType: { type: String, enum: ['overcharging', 'delay', 'bad_behaviour', 'poor_repair', 'safety_concern', 'other'], default: 'other' },
   description: { type: String, required: true },
   status: {
     type: String,
@@ -119,7 +123,9 @@ const ComplaintSchema = new Schema<IComplaintDocument>({
     default: 'open'
   },
   resolutionNote: { type: String },
-  createdAt: { type: String, default: () => new Date().toISOString() }
+  createdAt: { type: String, default: () => new Date().toISOString() },
+  updatedAt: { type: String },
+  resolvedAt: { type: String }
 }, { timestamps: true });
 
 export const ComplaintModel = mongoose.model<IComplaintDocument>('Complaint', ComplaintSchema);

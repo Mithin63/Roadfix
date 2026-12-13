@@ -20,8 +20,8 @@ export interface IMechanicProfile {
   serviceRadiusKm: number;
   hourlyRate: number;
   baseServiceFee: number;
-  currentLat: number;
-  currentLng: number;
+  currentLat?: number;
+  currentLng?: number;
   lastLocationUpdatedAt?: string;
   locationAccuracyMeters?: number;
   gpsStatus?: 'live' | 'stale' | 'disconnected';
@@ -52,11 +52,11 @@ const MechanicProfileSchema = new Schema<IMechanicProfile>(
     serviceRadiusKm: { type: Number, default: 15 },
     hourlyRate: { type: Number, default: 350 },
     baseServiceFee: { type: Number, default: 150 },
-    currentLat: { type: Number, default: 19.0760 },
-    currentLng: { type: Number, default: 72.8777 },
+    currentLat: { type: Number },
+    currentLng: { type: Number },
     lastLocationUpdatedAt: { type: String },
     locationAccuracyMeters: { type: Number },
-    gpsStatus: { type: String, enum: ['live', 'stale', 'disconnected'], default: 'live' },
+    gpsStatus: { type: String, enum: ['live', 'stale', 'disconnected'], default: 'disconnected' },
     totalRepairs: { type: Number, default: 0 },
     todayEarnings: { type: Number, default: 0 },
     totalEarnings: { type: Number, default: 0 },

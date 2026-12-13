@@ -1,7 +1,7 @@
 import { Router, Response } from 'express';
-import { db } from '../services/db';
+import { db, ACTIVE_BOOKING_STATUSES } from '../services/db';
 import { findMatchingMechanics } from '../services/matchingService';
-import { BreakdownProblem, VehicleCategory } from '../types';
+import { BreakdownProblem, MechanicProfile, User, VehicleCategory } from '../types';
 import {
   authenticateToken,
   sanitizeUser,
@@ -16,8 +16,75 @@ import {
 
 const router = Router();
 
-// Get all mechanics (authenticated)
+function formatCoarseArea(address?: string): string {
+  if (!address) return 'Service Area';
+  const parts = address.split(',').map(p => p.trim()).filter(Boolean);
+  return parts.length > 0 ? parts[parts.length - 1] : 'Service Area';
+}
+
+function buildPublicProfile(profile: MechanicProfile, includeLiveTracking: boolean) {
+  const gpsStatus = getGpsFreshnessStatus(profile.lastLocationUpdatedAt);
+  return {
+    userId: profile.userId,
+    workshopName: profile.workshopName,
+    experienceYears: profile.experienceYears,
+    rating: profile.rating,
+    reviewCount: profile.reviewCount,
+    isVerified: profile.isVerified,
+    skills: profile.skills,
+    supportedVehicleTypes: profile.supportedVehicleTypes,
+    equipment: profile.equipment,
+    isOnline: profile.isOnline,
+    serviceRadiusKm: profile.serviceRadiusKm,
+    hourlyRate: profile.hourlyRate,
+    baseServiceFee: profile.baseServiceFee,
+    totalRepairs: profile.totalRepairs,
+    address: includeLiveTracking ? profile.address : formatCoarseArea(profile.address),
+    gpsStatus,
+    ...(includeLiveTracking
+      ? {
+          currentLat: profile.currentLat,
+          currentLng: profile.currentLng,
+          lastLocationUpdatedAt: profile.lastLocationUpdatedAt
+        }
+      : {})
+  };
+}
+
+function formatMechanicForCaller(
+  user: User,
+  profile: MechanicProfile,
+  caller: { id: string; role: string },
+  hasActiveBooking: boolean,
+  allowActiveDetails: boolean
+) {
+  const isPrivileged = caller.role === 'admin' || caller.id === user.id;
+  if (isPrivileged) {
+    return {
+      ...sanitizeUser(user),
+      profile: {
+        ...profile,
+        gpsStatus: getGpsFreshnessStatus(profile.lastLocationUpdatedAt)
+      }
+    };
+  }
+
+  const revealContactAndCoords = allowActiveDetails && hasActiveBooking;
+  return {
+    id: user.id,
+    name: user.name,
+    role: user.role,
+    avatar: user.avatar,
+    createdAt: user.createdAt,
+    isBlocked: user.isBlocked,
+    ...(revealContactAndCoords ? { phone: user.phone } : {}),
+    profile: buildPublicProfile(profile, revealContactAndCoords)
+  };
+}
+
+// Get all mechanics (authenticated; hides phone, email & exact GPS coordinates from public/customer listings)
 router.get('/', authenticateToken, (req: AuthenticatedRequest, res: Response) => {
+  const caller = req.user!;
   const { isOnline, vehicleType, customerLat, customerLng } = req.query;
   let list = db.getAllMechanics();
 
@@ -35,13 +102,21 @@ router.get('/', authenticateToken, (req: AuthenticatedRequest, res: Response) =>
       : { valid: false };
 
   const enriched = list.map(m => {
-    const safeMech = sanitizeUser(m);
     const activeJob = db.getActiveBookingForMechanic(m.id);
     const gpsStatus = getGpsFreshnessStatus(m.profile.lastLocationUpdatedAt);
     const est =
-      coordCheck.valid && Number.isFinite(m.profile.currentLat) && Number.isFinite(m.profile.currentLng)
-        ? estimateRoadDistanceAndEta(m.profile.currentLat, m.profile.currentLng, coordCheck.lat!, coordCheck.lng!)
+      coordCheck.valid &&
+      Number.isFinite(m.profile.currentLat) &&
+      Number.isFinite(m.profile.currentLng)
+        ? estimateRoadDistanceAndEta(
+            m.profile.currentLat!,
+            m.profile.currentLng!,
+            coordCheck.lat!,
+            coordCheck.lng!
+          )
         : null;
+
+    const safeMech = formatMechanicForCaller(m, m.profile, caller, false, false);
 
     return {
       ...safeMech,
@@ -97,9 +172,10 @@ router.post('/match', authenticateToken, async (req: AuthenticatedRequest, res: 
   });
 });
 
-// Get mechanic by ID
+// Get mechanic by ID (reveals phone & live tracking coords only to self, admin, or customer with active booking)
 router.get('/:id', authenticateToken, (req: AuthenticatedRequest, res: Response) => {
   const { id } = req.params;
+  const caller = req.user!;
   const user = db.getUser(id);
   const profile = db.getMechanicProfile(id);
 
@@ -109,15 +185,20 @@ router.get('/:id', authenticateToken, (req: AuthenticatedRequest, res: Response)
 
   const reviews = db.getReviewsByMechanic(id);
   const activeJob = db.getActiveBookingForMechanic(id);
+  const callerHasActiveBooking =
+    caller.role === 'customer' &&
+    db.getBookingsByCustomer(caller.id).some(
+      b => b.mechanicId === id && ACTIVE_BOOKING_STATUSES.includes(b.status)
+    );
+
+  const safeMechanic = formatMechanicForCaller(user, profile, caller, callerHasActiveBooking, true);
+
   res.json({
     success: true,
     mechanic: {
-      ...sanitizeUser(user),
-      profile: {
-        ...profile,
-        gpsStatus: getGpsFreshnessStatus(profile.lastLocationUpdatedAt)
-      },
+      ...safeMechanic,
       isBusy: Boolean(activeJob),
+      hasActiveBooking: callerHasActiveBooking,
       reviews
     }
   });

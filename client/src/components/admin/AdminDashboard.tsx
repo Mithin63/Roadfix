@@ -31,6 +31,9 @@ export const AdminDashboard: React.FC = () => {
   const [mechanicsList, setMechanicsList] = useState<any[]>([]);
   const [bookingsList, setBookingsList] = useState<Booking[]>([]);
   const [complaintsList, setComplaintsList] = useState<Complaint[]>([]);
+  const [complaintDrafts, setComplaintDrafts] = useState<Record<string, { status: Complaint['status']; resolutionNote: string }>>({});
+  const [updatingComplaintId, setUpdatingComplaintId] = useState<string | null>(null);
+  const [complaintError, setComplaintError] = useState<string | null>(null);
   const [pricingCatalog, setPricingCatalog] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [searchFilter, setSearchFilter] = useState('');
@@ -87,14 +90,23 @@ export const AdminDashboard: React.FC = () => {
     }
   };
 
-  const handleResolveComplaint = async (complaintId: string) => {
+  const handleUpdateComplaint = async (complaintId: string) => {
+    const existing = complaintsList.find(c => c.id === complaintId);
+    const draft = complaintDrafts[complaintId];
+    const nextStatus = draft?.status || existing?.status || 'resolved';
+    const nextNote = draft?.resolutionNote !== undefined ? draft.resolutionNote : (existing?.resolutionNote || '');
+
+    setUpdatingComplaintId(complaintId);
+    setComplaintError(null);
     try {
-      await api.updateComplaint(complaintId, 'resolved', 'Complaint resolved by administrator.');
+      const res = await api.updateComplaint(complaintId, nextStatus, nextNote);
       setComplaintsList(prev =>
-        prev.map(c => (c.id === complaintId ? { ...c, status: 'resolved' } : c))
+        prev.map(c => (c.id === complaintId ? res.complaint : c))
       );
-    } catch (err) {
-      console.error(err);
+    } catch (err: any) {
+      setComplaintError(err?.message || 'Failed to update complaint status.');
+    } finally {
+      setUpdatingComplaintId(null);
     }
   };
 
@@ -650,37 +662,90 @@ export const AdminDashboard: React.FC = () => {
             <span className="text-xs text-slate-400 font-mono">{complaintsList.length} cases</span>
           </div>
 
+          {complaintError && (
+            <div className="p-3 rounded-xl bg-red-950/70 border border-red-500/50 text-red-200 text-xs flex items-center justify-between">
+              <span>{complaintError}</span>
+              <button type="button" onClick={() => setComplaintError(null)} className="text-red-300 font-bold">✕</button>
+            </div>
+          )}
+
           <div className="space-y-3">
-            {complaintsList.map((c) => (
-              <div key={c.id} className="p-5 rounded-3xl bg-[#111A2E] border border-[#1E2C48] space-y-2.5 text-xs shadow-lg">
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2">
-                    <span className="font-bold text-slate-100 font-heading">{c.customerName}</span>
-                    <span className="text-slate-500">vs</span>
-                    <span className="text-[#FFB51B] font-medium">{c.mechanicName}</span>
+            {complaintsList.map((c) => {
+              const draft = complaintDrafts[c.id] || {
+                status: c.status,
+                resolutionNote: c.resolutionNote || ''
+              };
+              const isSaving = updatingComplaintId === c.id;
+              return (
+                <div key={c.id} className="p-5 rounded-3xl bg-[#111A2E] border border-[#1E2C48] space-y-3 text-xs shadow-lg">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="font-mono font-bold text-[#38BDF8]">{c.bookingId}</span>
+                      <span className="font-bold text-slate-100 font-heading">{c.customerName}</span>
+                      <span className="text-slate-500">vs</span>
+                      <span className="text-[#FFB51B] font-medium">{c.mechanicName}</span>
+                      <span className="px-2 py-0.5 rounded bg-slate-800 text-slate-300 text-[10px] font-bold uppercase">
+                        {(c.category || c.issueType || c.reason || 'other').replace(/_/g, ' ')}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <span className="text-[10px] text-slate-400 font-mono">
+                        {new Date(c.createdAt).toLocaleString()}
+                      </span>
+                      <span className={`text-[10px] font-bold px-2.5 py-0.5 rounded uppercase border ${
+                        c.status === 'resolved'
+                          ? 'bg-[#10B981]/20 text-[#10B981] border-[#10B981]/30'
+                          : c.status === 'investigating'
+                          ? 'bg-amber-500/20 text-amber-300 border-amber-500/30'
+                          : c.status === 'dismissed'
+                          ? 'bg-slate-700/40 text-slate-400 border-slate-600'
+                          : 'bg-red-500/20 text-red-400 border-red-500/30'
+                      }`}>
+                        {c.status}
+                      </span>
+                    </div>
                   </div>
-                  <span className={`text-[10px] font-bold px-2.5 py-0.5 rounded uppercase border ${
-                    c.status === 'resolved' ? 'bg-[#10B981]/20 text-[#10B981] border-[#10B981]/30' : 'bg-red-500/20 text-red-400 border-red-500/30'
-                  }`}>
-                    {c.status}
-                  </span>
-                </div>
-                <p className="text-slate-300 font-medium">"{c.description}"</p>
-                {c.resolutionNote && (
-                  <p className="text-slate-400 italic">Resolution: {c.resolutionNote}</p>
-                )}
-                {c.status !== 'resolved' && (
-                  <div className="pt-2 flex justify-end">
-                    <button
-                      onClick={() => handleResolveComplaint(c.id)}
-                      className="px-4 py-2 rounded-xl bg-[#10B981] font-bold text-[#080D1C] text-xs transition-all shadow-[0_0_12px_rgba(16,185,129,0.3)] active:scale-95"
+                  <p className="text-slate-300 font-medium">&ldquo;{c.description}&rdquo;</p>
+                  <div className="pt-2 border-t border-[#1E2C48] grid grid-cols-1 md:grid-cols-4 gap-2 items-center">
+                    <select
+                      value={draft.status}
+                      onChange={(e) =>
+                        setComplaintDrafts(prev => ({
+                          ...prev,
+                          [c.id]: { ...draft, status: e.target.value as Complaint['status'] }
+                        }))
+                      }
+                      className="px-3 py-2 rounded-xl bg-[#080D1C] border border-[#1E2C48] text-xs text-slate-100"
                     >
-                      Mark Resolved
+                      <option value="open">Open</option>
+                      <option value="investigating">Investigating</option>
+                      <option value="resolved">Resolved</option>
+                      <option value="dismissed">Dismissed</option>
+                    </select>
+                    <input
+                      type="text"
+                      value={draft.resolutionNote}
+                      onChange={(e) =>
+                        setComplaintDrafts(prev => ({
+                          ...prev,
+                          [c.id]: { ...draft, resolutionNote: e.target.value }
+                        }))
+                      }
+                      placeholder="Enter admin resolution note..."
+                      className="md:col-span-2 px-3 py-2 rounded-xl bg-[#080D1C] border border-[#1E2C48] text-xs text-slate-100 placeholder-slate-500"
+                    />
+                    <button
+                      type="button"
+                      disabled={isSaving}
+                      onClick={() => handleUpdateComplaint(c.id)}
+                      className="px-4 py-2 rounded-xl bg-[#10B981] hover:bg-emerald-400 disabled:opacity-50 font-bold text-[#080D1C] text-xs transition-all"
+                    >
+                      {isSaving ? 'Saving...' : 'Update Complaint'}
                     </button>
                   </div>
-                )}
-              </div>
-            ))}
+                </div>
+              );
+            })}
           </div>
         </div>
       )}

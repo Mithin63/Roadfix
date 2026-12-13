@@ -9,7 +9,6 @@ import {
 export interface MechanicMatchResult {
   mechanicId: string;
   name: string;
-  phone: string;
   avatar: string;
   workshopName: string;
   experienceYears: number;
@@ -133,7 +132,7 @@ export async function findMatchingMechanics(params: {
 
     const mechLat = profile.currentLat;
     const mechLng = profile.currentLng;
-    if (!Number.isFinite(mechLat) || !Number.isFinite(mechLng)) continue;
+    if (typeof mechLat !== 'number' || typeof mechLng !== 'number' || !Number.isFinite(mechLat) || !Number.isFinite(mechLng)) continue;
 
     const est = estimateRoadDistanceAndEta(mechLat, mechLng, customerLat, customerLng);
     const serviceRadius = maxRadiusKm || profile.serviceRadiusKm || 15;
@@ -193,7 +192,6 @@ export async function findMatchingMechanics(params: {
     const candidate: MechanicMatchResult = {
       mechanicId: item.id,
       name: item.name,
-      phone: item.phone,
       avatar: item.avatar,
       workshopName: profile.workshopName,
       experienceYears: profile.experienceYears,
@@ -269,7 +267,7 @@ export async function findMatchingMechanics(params: {
     await Promise.all(
       selected.map(async (m) => {
         const prof = db.getMechanicProfile(m.mechanicId);
-        if (!prof) return;
+        if (!prof || typeof prof.currentLat !== 'number' || typeof prof.currentLng !== 'number') return;
         const route = await calculateRouteAndEta(prof.currentLat, prof.currentLng, customerLat, customerLng);
         m.straightLineDistanceKm = route.straightLineDistanceKm;
         m.roadDistanceKm = route.roadDistanceKm;

@@ -11,7 +11,10 @@ import {
   AuthenticatedRequest
 } from '../middleware/auth';
 import { createRateLimiter } from '../middleware/rateLimit';
-import { validateCoordinates } from '../services/routingService';
+import {
+  validateCoordinates,
+  validateAddressMatchesCoordinates
+} from '../services/routingService';
 
 const router = Router();
 
@@ -214,9 +217,37 @@ router.post('/register', registerRateLimiter, async (req: Request, res: Response
     });
   }
 
-  const coordCheck = lat !== undefined && lng !== undefined ? validateCoordinates(lat, lng) : { valid: false };
-  const resolvedLat = coordCheck.valid ? coordCheck.lat! : 19.0760;
-  const resolvedLng = coordCheck.valid ? coordCheck.lng! : 72.8777;
+  let resolvedLat: number | undefined;
+  let resolvedLng: number | undefined;
+  const hasAnyCoordInput = lat !== undefined || lng !== undefined;
+
+  if (hasAnyCoordInput) {
+    const coordCheck = validateCoordinates(lat, lng);
+    if (!coordCheck.valid) {
+      return res.status(400).json({
+        success: false,
+        code: 'INVALID_COORDINATES',
+        message: coordCheck.error || 'Submitted GPS coordinates are invalid.'
+      });
+    }
+    resolvedLat = coordCheck.lat!;
+    resolvedLng = coordCheck.lng!;
+
+    if (address && String(address).trim()) {
+      const addrCheck = await validateAddressMatchesCoordinates(
+        String(address).trim(),
+        resolvedLat,
+        resolvedLng
+      );
+      if (!addrCheck.valid) {
+        return res.status(400).json({
+          success: false,
+          code: 'LOCATION_ADDRESS_MISMATCH',
+          message: addrCheck.error || 'Submitted address does not match GPS coordinates.'
+        });
+      }
+    }
+  }
 
   const hashedPassword = bcrypt.hashSync(password.trim(), 10);
   const selectedRole = role === 'mechanic' ? 'mechanic' : 'customer';
@@ -233,8 +264,9 @@ router.post('/register', registerRateLimiter, async (req: Request, res: Response
       ? 'https://images.unsplash.com/photo-1622253692010-333f2da6031d?auto=format&fit=crop&w=200&q=80'
       : 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?auto=format&fit=crop&w=200&q=80',
     address: address?.trim() || 'Location pending GPS verification',
-    lat: resolvedLat,
-    lng: resolvedLng,
+    ...(resolvedLat !== undefined && resolvedLng !== undefined
+      ? { lat: resolvedLat, lng: resolvedLng }
+      : {}),
     createdAt: new Date().toISOString(),
     isBlocked: false
   };
@@ -281,14 +313,20 @@ router.post('/register', registerRateLimiter, async (req: Request, res: Response
         : ['Battery Jumpstart', 'Tyre Puncture & Replacement', 'Brake Repair', 'Emergency Fuel Delivery'],
       supportedVehicleTypes: ['car', 'bike', 'scooter'],
       equipment: ['Hydraulic Jack', 'Tyre Inflator', 'Heavy Spanner Set', 'Jumper Cables', 'OBD-II Scanner'],
-      isOnline: true,
+      isOnline: resolvedLat !== undefined && resolvedLng !== undefined,
       serviceRadiusKm: 15,
       hourlyRate: 350,
       baseServiceFee: 150,
-      currentLat: resolvedLat,
-      currentLng: resolvedLng,
-      lastLocationUpdatedAt: coordCheck.valid ? new Date().toISOString() : undefined,
-      gpsStatus: coordCheck.valid ? 'live' : 'disconnected',
+      ...(resolvedLat !== undefined && resolvedLng !== undefined
+        ? {
+            currentLat: resolvedLat,
+            currentLng: resolvedLng,
+            lastLocationUpdatedAt: new Date().toISOString(),
+            gpsStatus: 'live' as const
+          }
+        : {
+            gpsStatus: 'disconnected' as const
+          }),
       totalRepairs: 0,
       todayEarnings: 0,
       totalEarnings: 0,

@@ -51,6 +51,9 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
   const [nearbyMechanics, setNearbyMechanics] = useState<any[]>([]);
   const [maintenanceDue, setMaintenanceDue] = useState<any | null>(null);
   const [loading, setLoading] = useState(true);
+  const [dashboardError, setDashboardError] = useState<string | null>(null);
+  const [isCancellingBooking, setIsCancellingBooking] = useState(false);
+  const [cancelError, setCancelError] = useState<string | null>(null);
 
   const quickServices: { id: BreakdownProblem; label: string; icon: any; color: string; desc: string }[] = [
     { id: 'flat_tyre', label: 'Puncture Repair', icon: Disc, color: 'from-cyan-500/20 to-cyan-600/10 border-cyan-500/30 text-cyan-400', desc: 'Puncture vulcanizing & spare mount' },
@@ -68,6 +71,7 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
     if (!user) return;
     try {
       setLoading(true);
+      setDashboardError(null);
       const bookingsRes = await api.getBookings({ customerId: user.id });
       const current = Array.isArray(bookingsRes?.bookings)
         ? bookingsRes.bookings.find(b => !['completed', 'repair_completed', 'payment_completed', 'cancelled'].includes(b.status))
@@ -90,10 +94,24 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
         ? maintRes.reminders.find((r: any) => r.isDueSoon)
         : null;
       setMaintenanceDue(due || null);
-    } catch (err) {
-      console.error(err);
+    } catch (err: any) {
+      setDashboardError(err?.message || 'Unable to sync live bookings and nearby mechanics. Check your connection.');
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleCancelActiveBooking = async (bookingId: string) => {
+    if (isCancellingBooking) return;
+    setCancelError(null);
+    setIsCancellingBooking(true);
+    try {
+      await api.updateBookingStatus(bookingId, 'cancelled', 'Cancelled by customer from dashboard');
+      await loadData();
+    } catch (err: any) {
+      setCancelError(err?.message || 'Could not cancel booking. Please retry.');
+    } finally {
+      setIsCancellingBooking(false);
     }
   };
 
@@ -194,6 +212,24 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
         </div>
       </div>
 
+      {/* Network Error Banner */}
+      {dashboardError && (
+        <div className="p-4 rounded-2xl bg-red-950/70 border border-red-500/50 text-red-200 text-xs flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 text-red-400 shrink-0" />
+            <span>{dashboardError}</span>
+          </div>
+          <button
+            type="button"
+            disabled={loading}
+            onClick={loadData}
+            className="px-3.5 py-1.5 rounded-xl bg-red-500 hover:bg-red-400 disabled:opacity-50 text-white font-bold text-xs shrink-0"
+          >
+            {loading ? 'Retrying...' : 'Retry'}
+          </button>
+        </div>
+      )}
+
       {/* GPS Status Alert Banner (When Permission Denied or Unavailable) */}
       {(activeLocation.status === 'denied' || activeLocation.status === 'unavailable') && (
         <div 
@@ -278,18 +314,32 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
               </button>
 
               <button
-                onClick={async () => {
+                type="button"
+                disabled={isCancellingBooking}
+                onClick={() => {
                   if (confirm(`Cancel active roadside request ${activeBooking.id}?`)) {
-                    await api.updateBookingStatus(activeBooking.id, 'cancelled', 'Cancelled by customer from dashboard');
-                    loadData();
+                    handleCancelActiveBooking(activeBooking.id);
                   }
                 }}
-                className="btn-auto px-3.5 py-2.5 rounded-xl bg-red-500/15 hover:bg-red-500/25 text-red-400 border border-red-500/30 font-bold text-xs transition-colors"
+                className="btn-auto px-3.5 py-2.5 rounded-xl bg-red-500/15 hover:bg-red-500/25 disabled:opacity-50 text-red-400 border border-red-500/30 font-bold text-xs transition-colors"
               >
-                Cancel Request
+                {isCancellingBooking ? 'Cancelling...' : 'Cancel Request'}
               </button>
             </div>
           </div>
+          {cancelError && (
+            <div className="mt-3 p-3 rounded-xl bg-red-950/70 border border-red-500/50 text-red-200 text-xs flex items-center justify-between gap-2">
+              <span>{cancelError}</span>
+              <button
+                type="button"
+                disabled={isCancellingBooking}
+                onClick={() => handleCancelActiveBooking(activeBooking.id)}
+                className="px-3 py-1 rounded bg-red-500 text-white font-bold text-[11px]"
+              >
+                Retry
+              </button>
+            </div>
+          )}
         </div>
       )}
 
