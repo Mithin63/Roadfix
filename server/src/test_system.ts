@@ -14,9 +14,10 @@ import adminRoutes from './routes/admin';
 import paymentRoutes from './routes/payments';
 import maintenanceRoutes from './routes/maintenance';
 import sosRoutes from './routes/sos';
-import { db } from './services/db';
+import { db, computeInvoiceTotals } from './services/db';
 import { isDatabaseConnected, connectMongoDB, getDatabaseStatus } from './config/database';
-import { generateToken } from './middleware/auth';
+import { generateToken, assertJwtSecretConfigured } from './middleware/auth';
+import { clearRateLimiter } from './middleware/rateLimit';
 import { calculateRouteAndEta, getGpsFreshnessStatus } from './services/routingService';
 
 async function runTests() {
@@ -118,7 +119,11 @@ async function runTests() {
     const healthData: any = await healthRes.json();
     assert(healthRes.status === 200 && healthData.status === 'ok', 'Health check returns status: ok');
     if (!dbConnected) {
-      assert(healthData.persistenceMode === 'temporary_local_fallback' && healthData.isPermanent === false, 'Health truthfully reports temporary fallback when MongoDB is disconnected');
+      assert(
+        ['development_local_fallback', 'unavailable_strict'].includes(healthData.persistenceMode) &&
+          healthData.isPermanent === false,
+        'Health truthfully reports local fallback when MongoDB is disconnected'
+      );
       assert(Boolean(healthData.warning) && !JSON.stringify(healthData).includes('@'), 'Health exposes clear warning without leaking DB credentials');
     } else {
       assert(healthData.persistenceMode === 'mongodb' && healthData.isPermanent === true, 'Health confirms MongoDB persistence');
@@ -205,13 +210,79 @@ async function runTests() {
     });
     assert(spoofRes.status === 401, 'Spoofed x-user-id header without JWT is rejected (401)');
 
-    // Reset password without matching phone must fail
+    // Reset password without matching phone AND non-existent email must return identical uniform response (no account enumeration)
     const badResetRes = await fetch(`${baseUrl}/api/auth/reset-password`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ email: regEmail, phone: '0000', newPassword: 'NewPass123' })
     });
-    assert(badResetRes.status === 403, 'Password reset without matching phone rejected (403)');
+    const badResetData: any = await badResetRes.json();
+    const unknownResetRes = await fetch(`${baseUrl}/api/auth/reset-password`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: `nonexistent_${ts}@example.com`, phone: '0000', newPassword: 'NewPass123' })
+    });
+    const unknownResetData: any = await unknownResetRes.json();
+    assert(
+      badResetRes.status === 400 &&
+        unknownResetRes.status === 400 &&
+        badResetData.message === unknownResetData.message,
+      'Password reset returns uniform response for wrong phone and unknown email (no account enumeration)'
+    );
+
+    // Invalid JWT rejected with 401
+    const invalidJwtRes = await fetch(`${baseUrl}/api/auth/me`, {
+      headers: { Authorization: 'Bearer invalid.jwt.token' }
+    });
+    assert(invalidJwtRes.status === 401, 'Invalid JWT token rejected with 401');
+
+    // Missing/weak JWT_SECRET in production must fail fast
+    const prevNodeEnv = process.env.NODE_ENV;
+    const prevJwtSecret = process.env.JWT_SECRET;
+    process.env.NODE_ENV = 'production';
+    delete process.env.JWT_SECRET;
+    let jwtFailedFast = false;
+    try {
+      assertJwtSecretConfigured();
+    } catch {
+      jwtFailedFast = true;
+    }
+    assert(jwtFailedFast, 'Missing JWT_SECRET in production throws fail-fast error');
+
+    // Missing MONGODB_URI in production must fail fast (no silent JSON fallback)
+    const prevMongoUri = process.env.MONGODB_URI;
+    delete process.env.MONGODB_URI;
+    let mongoFailedFast = false;
+    try {
+      await connectMongoDB();
+    } catch {
+      mongoFailedFast = true;
+    }
+    assert(mongoFailedFast, 'Missing MONGODB_URI in production throws fail-fast error (no silent JSON fallback)');
+
+    // Restore env
+    process.env.NODE_ENV = prevNodeEnv;
+    if (prevJwtSecret !== undefined) process.env.JWT_SECRET = prevJwtSecret;
+    else delete process.env.JWT_SECRET;
+    if (prevMongoUri !== undefined) process.env.MONGODB_URI = prevMongoUri;
+    else delete process.env.MONGODB_URI;
+
+    // Login rate limiting test (5 failed attempts -> 6th returns 429)
+    const rateEmail = `ratelimit_${ts}@example.com`;
+    for (let i = 0; i < 5; i++) {
+      await fetch(`${baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: rateEmail, password: 'wrong' })
+      });
+    }
+    const rateLimitedRes = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: rateEmail, password: 'wrong' })
+    });
+    assert(rateLimitedRes.status === 429, 'Login endpoint enforces rate limiting (429 after 5 attempts)');
+    clearRateLimiter('auth-login');
 
     // 5. GPS Disabled & Invalid Coordinates Validation
     console.log('\n▶ [TEST 5] Testing GPS Disabled & Invalid Coordinate Validation...');
@@ -325,6 +396,22 @@ async function runTests() {
 
     // 8. Booking Creation, Duplicate Guard, Busy Mechanic & Conflicting Assignment
     console.log('\n▶ [TEST 8] Testing Booking Creation, Duplicate Guard & Busy Mechanic Prevention...');
+    // Strict DB persistence failure test when MongoDB is disconnected
+    if (!dbConnected) {
+      process.env.STRICT_MONGO_PERSISTENCE = 'true';
+      const strictFailRes = await fetch(`${baseUrl}/api/bookings`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
+        body: JSON.stringify({
+          vehicleId: createdVehicleId,
+          serviceType: 'flat_tyre',
+          pickupLocation: { latitude: 19.0596, longitude: 72.8295, address: 'Hill Road, Bandra West, Mumbai' }
+        })
+      });
+      assert(strictFailRes.status === 503, 'Strict persistence returns 503 when MongoDB is unavailable (never falsely claims saved)');
+      delete process.env.STRICT_MONGO_PERSISTENCE;
+    }
+
     const bookingRes = await fetch(`${baseUrl}/api/bookings`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
@@ -408,6 +495,21 @@ async function runTests() {
       headers: { Authorization: `Bearer ${authToken}` }
     });
     assert(nonAdminStats.status === 403, 'Non-admin accessing /api/admin/stats rejected (403)');
+
+    // Reject review and payment on incomplete booking
+    const earlyReviewRes = await fetch(`${baseUrl}/api/reviews`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
+      body: JSON.stringify({ bookingId, overallRating: 5, comment: 'Too early' })
+    });
+    assert(earlyReviewRes.status === 400, 'Review before booking completion rejected (400)');
+
+    const earlyPayRes = await fetch(`${baseUrl}/api/payments/process`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
+      body: JSON.stringify({ bookingId, amount: 100, method: 'upi' })
+    });
+    assert(earlyPayRes.status === 400, 'Payment before booking completion rejected (400)');
 
     // 10. Equipment Confirmation & Booking State Machine Validation
     console.log('\n▶ [TEST 10] Testing Equipment Checklist & Workflow Transition Validation...');
@@ -501,20 +603,98 @@ async function runTests() {
     assert(fallbackRoute.distanceSource === 'haversine_estimate' && fallbackRoute.roadDistanceKm > fallbackRoute.straightLineDistanceKm && Boolean(fallbackRoute.routingError), 'Routing outage falls back gracefully to Haversine road-factor estimate');
     delete process.env.ROUTING_API_URL;
 
-    // 12. Payment, Invoice, Admin Stats & Restart Persistence
-    console.log('\n▶ [TEST 12] Testing Payment, Invoice, Admin Stats & Server Restart Persistence...');
+    // 12. Authoritative GST Payment, Invoice, Review Validation, Admin Stats & Restart Persistence
+    console.log('\n▶ [TEST 12] Testing GST Payment Truth, Review Attribution/Validation & Restart Persistence...');
+
+    // Review cannot be submitted before payment/completion? Here booking is 'completed', so test invalid rating & mismatched mechanic first!
+    const badRatingRes = await fetch(`${baseUrl}/api/reviews`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
+      body: JSON.stringify({ bookingId, overallRating: 6, comment: 'Invalid 6-star rating' })
+    });
+    assert(badRatingRes.status === 400, 'Invalid rating (6 stars) rejected with 400');
+
+    const zeroRatingRes = await fetch(`${baseUrl}/api/reviews`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
+      body: JSON.stringify({ bookingId, overallRating: 0, comment: 'Invalid 0-star rating' })
+    });
+    assert(zeroRatingRes.status === 400, 'Invalid rating (0 stars) rejected with 400');
+
+    // Authoritative GST payment quote & tampered amount rejection
+    const quoteRes = await fetch(`${baseUrl}/api/payments/quote/${bookingId}`, {
+      headers: { Authorization: `Bearer ${authToken}` }
+    });
+    const quoteData: any = await quoteRes.json();
+    const currentBooking = db.getBooking(bookingId)!;
+    const expectedTotals = computeInvoiceTotals(currentBooking.pricing);
+    assert(quoteRes.status === 200 && quoteData.total === expectedTotals.total, 'Payment quote matches backend GST-inclusive calculation');
+
+    const tamperedPayRes = await fetch(`${baseUrl}/api/payments/process`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
+      body: JSON.stringify({ bookingId, amount: 1, method: 'upi', upiId: 'arun@okaxis' })
+    });
+    assert(tamperedPayRes.status === 400, 'Tampered client payment amount (₹1) rejected with 400 AMOUNT_MISMATCH');
+
+    const preTaxPayRes = await fetch(`${baseUrl}/api/payments/process`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
+      body: JSON.stringify({ bookingId, amount: expectedTotals.subtotal, method: 'upi', upiId: 'arun@okaxis' })
+    });
+    assert(preTaxPayRes.status === 400, 'Pre-GST subtotal payment amount rejected with 400 AMOUNT_MISMATCH');
+
     const payRes = await fetch(`${baseUrl}/api/payments/process`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
-      body: JSON.stringify({ bookingId, amount: 500, method: 'upi', upiId: 'arun@okaxis' })
+      body: JSON.stringify({ bookingId, amount: expectedTotals.total, method: 'upi', upiId: 'arun@okaxis' })
     });
     const payData: any = await payRes.json();
-    assert(payRes.status === 200 && payData.payment.status === 'success', 'Payment succeeded');
+    assert(payRes.status === 200 && payData.payment.status === 'success', 'Payment succeeded with authoritative GST-inclusive amount');
+    assert(payData.payment.amount === payData.invoice.total && payData.invoice.total === expectedTotals.subtotal + expectedTotals.tax, 'Payment amount and invoice GST-inclusive total match exactly');
+
+    const dupPayRes = await fetch(`${baseUrl}/api/payments/process`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
+      body: JSON.stringify({ bookingId, amount: expectedTotals.total, method: 'upi' })
+    });
+    assert(dupPayRes.status === 409, 'Duplicate payment rejected with 409 DUPLICATE_PAYMENT');
 
     const invRes = await fetch(`${baseUrl}/api/payments/invoice/${bookingId}`, {
       headers: { Authorization: `Bearer ${authToken}` }
     });
     assert(invRes.status === 200 && (await invRes.json() as any).invoice.bookingId === bookingId, 'Invoice retrieved for booking');
+
+    // Review attribution: omit mechanicId -> backend assigns actual booking.mechanicId (never hardcoded mech-1)
+    const wrongMechRevRes = await fetch(`${baseUrl}/api/reviews`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
+      body: JSON.stringify({ bookingId, mechanicId: 'mech-wrong-id', overallRating: 5, comment: 'Wrong mech test' })
+    });
+    assert(wrongMechRevRes.status === 400, 'Review with mismatched mechanicId rejected with 400');
+
+    const validRevRes = await fetch(`${baseUrl}/api/reviews`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
+      body: JSON.stringify({
+        bookingId,
+        overallRating: 5,
+        responseTimeRating: 5,
+        professionalismRating: 5,
+        repairQualityRating: 5,
+        pricingTransparencyRating: 5,
+        comment: 'Great service!'
+      })
+    });
+    const validRevData: any = await validRevRes.json();
+    assert(validRevRes.status === 201 && validRevData.review.mechanicId === assignedMechId, `Review attributed to actual assigned mechanic (${assignedMechId})`);
+
+    const dupRevRes = await fetch(`${baseUrl}/api/reviews`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
+      body: JSON.stringify({ bookingId, overallRating: 4, comment: 'Duplicate review attempt' })
+    });
+    assert(dupRevRes.status === 409, 'Duplicate review for same booking rejected with 409 DUPLICATE_REVIEW');
 
     // Admin stats with real admin JWT
     const adminUser = db.getUser('admin-1')!;

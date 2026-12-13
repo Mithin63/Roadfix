@@ -1,7 +1,7 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { useAuth } from '../../context/AuthContext';
 import { api } from '../../services/api';
-import { Star, X, CheckCircle2 } from 'lucide-react';
+import { Star, X, CheckCircle2, AlertCircle } from 'lucide-react';
 
 interface ReviewModalProps {
   bookingId: string;
@@ -13,12 +13,14 @@ interface ReviewModalProps {
 
 export const ReviewModal: React.FC<ReviewModalProps> = ({
   bookingId,
-  mechanicId = 'mech-1',
+  mechanicId,
   isOpen,
   onClose,
   onReviewSubmitted
 }) => {
   const { user } = useAuth();
+  const [resolvedMechanicId, setResolvedMechanicId] = useState<string | undefined>(mechanicId);
+  const [mechanicName, setMechanicName] = useState<string | undefined>(undefined);
   const [overallRating, setOverallRating] = useState(5);
   const [responseTimeRating, setResponseTimeRating] = useState(5);
   const [professionalismRating, setProfessionalismRating] = useState(5);
@@ -27,30 +29,49 @@ export const ReviewModal: React.FC<ReviewModalProps> = ({
   const [comment, setComment] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [submitted, setSubmitted] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  React.useEffect(() => {
+  useEffect(() => {
     if (isOpen) {
       document.body.style.overflow = 'hidden';
+      setSubmitted(false);
+      setErrorMsg(null);
+      setResolvedMechanicId(mechanicId);
+      setMechanicName(undefined);
+
+      if (bookingId) {
+        api.getBooking(bookingId)
+          .then(res => {
+            if (res?.booking?.mechanicId) {
+              setResolvedMechanicId(res.booking.mechanicId);
+              setMechanicName(res.booking.mechanicName);
+            }
+          })
+          .catch(() => {
+            // Backend also resolves mechanicId directly from bookingId
+          });
+      }
     } else {
       document.body.style.overflow = '';
     }
     return () => {
       document.body.style.overflow = '';
     };
-  }, [isOpen]);
+  }, [isOpen, bookingId, mechanicId]);
 
-  if (!isOpen) return null;
+  if (!isOpen || !bookingId) return null;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!user) return;
+    setErrorMsg(null);
     setIsSubmitting(true);
 
     try {
       await api.addReview({
         bookingId,
         customerId: user.id,
-        mechanicId,
+        ...(resolvedMechanicId ? { mechanicId: resolvedMechanicId } : {}),
         overallRating,
         responseTimeRating,
         professionalismRating,
@@ -64,8 +85,8 @@ export const ReviewModal: React.FC<ReviewModalProps> = ({
       setTimeout(() => {
         onClose();
       }, 1800);
-    } catch (err) {
-      console.error(err);
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Could not submit review. Please try again.');
     } finally {
       setIsSubmitting(false);
     }
@@ -100,8 +121,12 @@ export const ReviewModal: React.FC<ReviewModalProps> = ({
       <div className="w-full max-w-md bg-[#111A2E] border border-[#1E2C48] rounded-3xl shadow-2xl p-6 text-left space-y-4 animate-in zoom-in-95">
         <div className="flex items-center justify-between pb-3 border-b border-[#1E2C48]">
           <div>
-            <h3 className="text-base font-extrabold text-[#F1F5F9] font-heading">Rate & Review Mechanic</h3>
-            <p className="text-[11px] text-[#94A3B8]">Help the community with your feedback</p>
+            <h3 className="text-base font-extrabold text-[#F1F5F9] font-heading">
+              Rate & Review {mechanicName || 'Mechanic'}
+            </h3>
+            <p className="text-[11px] text-[#94A3B8]">
+              Booking {bookingId} • Help the community with your feedback
+            </p>
           </div>
           <button
             onClick={onClose}
@@ -119,6 +144,13 @@ export const ReviewModal: React.FC<ReviewModalProps> = ({
           </div>
         ) : (
           <form onSubmit={handleSubmit} className="space-y-4">
+            {errorMsg && (
+              <div className="p-3 rounded-xl bg-red-950/70 border border-red-500/50 text-red-200 text-xs flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />
+                <span>{errorMsg}</span>
+              </div>
+            )}
+
             <div className="space-y-1">
               <StarRatingInput
                 label="Overall Service Experience"

@@ -176,9 +176,9 @@ router.put('/:id/status', authenticateToken, async (req: AuthenticatedRequest, r
 
   for (const b of activeBookings) {
     if (gpsDisconnected === true || isOnline === false) {
-      db.updateBooking(b.id, {
+      await db.updateBooking(b.id, {
         mechanicGpsStatus: gpsDisconnected ? 'disconnected' : getGpsFreshnessStatus(b.mechanicLocationUpdatedAt)
-      });
+      }).catch(() => {});
     } else if (hasValidGps) {
       const route = await calculateRouteAndEta(
         updates.currentLat,
@@ -187,7 +187,7 @@ router.put('/:id/status', authenticateToken, async (req: AuthenticatedRequest, r
         b.customerLng,
         ['en_route', 'travelling'].includes(b.status) ? 0 : 2
       );
-      db.updateBooking(b.id, {
+      await db.updateBooking(b.id, {
         mechanicLat: updates.currentLat,
         mechanicLng: updates.currentLng,
         mechanicLocationUpdatedAt: now,
@@ -199,7 +199,7 @@ router.put('/:id/status', authenticateToken, async (req: AuthenticatedRequest, r
         distanceSource: route.distanceSource,
         etaSource: route.etaSource,
         routeGeometry: route.routeGeometry
-      });
+      }).catch(() => {});
     }
   }
 

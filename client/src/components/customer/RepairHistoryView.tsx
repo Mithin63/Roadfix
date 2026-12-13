@@ -16,7 +16,7 @@ import {
 
 interface RepairHistoryViewProps {
   onViewInvoice: (bookingId: string) => void;
-  onRateBooking: (bookingId: string) => void;
+  onRateBooking: (bookingId: string, mechanicId?: string) => void;
   onBack?: () => void;
 }
 
@@ -145,7 +145,7 @@ export const RepairHistoryView: React.FC<RepairHistoryViewProps> = ({
                     </button>
                     {selectedRecord.status === 'payment_completed' && (
                       <button
-                        onClick={() => onRateBooking(selectedRecord.id)}
+                        onClick={() => onRateBooking(selectedRecord.id, selectedRecord.mechanicId)}
                         className="px-3.5 py-2 rounded-xl bg-[#FFB51B] hover:bg-[#FFD166] text-xs font-bold text-[#080D1C] flex items-center gap-1.5 transition-all shadow-[0_0_15px_rgba(255,181,27,0.3)] active:scale-95"
                       >
                         <Star className="w-3.5 h-3.5 fill-[#080D1C]" />

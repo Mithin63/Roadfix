@@ -1,17 +1,36 @@
 import { Router, Response } from 'express';
-import { db } from '../services/db';
+import { db, computeInvoiceTotals, DatabasePersistenceError } from '../services/db';
 import { Payment } from '../types';
 import { authenticateToken, requireRole, AuthenticatedRequest } from '../middleware/auth';
 
 const router = Router();
 
-// Process payment (booking customer or admin)
-router.post('/process', authenticateToken, (req: AuthenticatedRequest, res: Response) => {
+// Get authoritative payment quote (subtotal, 18% GST, total) for a booking
+router.get('/quote/:bookingId', authenticateToken, (req: AuthenticatedRequest, res: Response) => {
+  const { bookingId } = req.params;
+  const caller = req.user!;
+  const booking = db.getBooking(bookingId);
+  if (!booking) {
+    return res.status(404).json({ success: false, message: 'Booking not found' });
+  }
+  if (caller.role !== 'admin' && booking.customerId !== caller.id && booking.mechanicId !== caller.id) {
+    return res.status(403).json({ success: false, message: 'Forbidden: Not authorized to view this payment quote.' });
+  }
+  const totals = computeInvoiceTotals(booking.pricing);
+  res.json({ success: true, bookingId, ...totals });
+});
+
+// Process payment (booking customer or admin; backend is source of truth for GST-inclusive total)
+router.post('/process', authenticateToken, async (req: AuthenticatedRequest, res: Response) => {
   const caller = req.user!;
   const { bookingId, customerId: bodyCustomerId, amount, method, upiId, cardLast4 } = req.body;
 
-  if (!bookingId || !amount || !method) {
-    return res.status(400).json({ success: false, message: 'Missing required payment fields' });
+  if (!bookingId || !method) {
+    return res.status(400).json({ success: false, message: 'bookingId and payment method are required.' });
+  }
+
+  if (!['upi', 'card', 'wallet', 'cash'].includes(method)) {
+    return res.status(400).json({ success: false, message: 'Invalid payment method.' });
   }
 
   const booking = db.getBooking(bookingId);
@@ -26,15 +45,51 @@ router.post('/process', authenticateToken, (req: AuthenticatedRequest, res: Resp
     });
   }
 
+  if (bodyCustomerId && bodyCustomerId !== booking.customerId && caller.role !== 'admin') {
+    return res.status(403).json({
+      success: false,
+      message: 'Forbidden: Customer ID mismatch.'
+    });
+  }
+
   if (booking.status === 'cancelled') {
     return res.status(400).json({ success: false, message: 'Cannot process payment for a cancelled booking.' });
   }
 
-  if (booking.status === 'payment_completed') {
-    return res.status(409).json({ success: false, message: 'Payment has already been completed for this booking.' });
+  if (booking.status === 'payment_completed' || db.hasSuccessfulPaymentForBooking(bookingId)) {
+    return res.status(409).json({
+      success: false,
+      code: 'DUPLICATE_PAYMENT',
+      message: 'Payment has already been completed for this booking.'
+    });
   }
 
-  const effectiveCustomerId = bodyCustomerId && caller.role === 'admin' ? bodyCustomerId : booking.customerId;
+  if (!['completed', 'repair_completed'].includes(booking.status)) {
+    return res.status(400).json({
+      success: false,
+      code: 'BOOKING_NOT_COMPLETED',
+      message: `Payment is only allowed after repair completion (current status: '${booking.status}').`
+    });
+  }
+
+  const totals = computeInvoiceTotals(booking.pricing);
+
+  // Reject any client-modified payment amount that disagrees with the authoritative GST-inclusive total
+  if (amount !== undefined) {
+    const submitted = Number(amount);
+    if (!Number.isFinite(submitted) || Math.abs(submitted - totals.total) > 0) {
+      return res.status(400).json({
+        success: false,
+        code: 'AMOUNT_MISMATCH',
+        message: `Payment amount mismatch: expected GST-inclusive total ₹${totals.total} (subtotal ₹${totals.subtotal} + 18% GST ₹${totals.tax}), received ₹${amount}.`,
+        expectedTotal: totals.total,
+        subtotal: totals.subtotal,
+        tax: totals.tax
+      });
+    }
+  }
+
+  const effectiveCustomerId = booking.customerId;
   const paymentId = `pay_${Date.now()}`;
   const txRef = `RR-TXN-${Math.floor(100000 + Math.random() * 900000)}`;
 
@@ -43,7 +98,7 @@ router.post('/process', authenticateToken, (req: AuthenticatedRequest, res: Resp
     bookingId,
     customerId: effectiveCustomerId,
     mechanicId: booking.mechanicId,
-    amount: Number(amount),
+    amount: totals.total,
     method,
     upiId,
     cardLast4,
@@ -52,15 +107,22 @@ router.post('/process', authenticateToken, (req: AuthenticatedRequest, res: Resp
     paidAt: new Date().toISOString()
   };
 
-  db.createPayment(payment);
+  try {
+    await db.createPayment(payment);
+  } catch (err: any) {
+    if (err instanceof DatabasePersistenceError) {
+      return res.status(err.statusCode).json({ success: false, message: err.message });
+    }
+    return res.status(409).json({ success: false, message: err?.message || 'Unable to process payment.' });
+  }
+
   const invoice = db.getInvoiceByBookingId(bookingId);
 
-  // Send notifications
   db.addNotification({
     id: `notif-${Date.now()}-c-pay`,
     userId: effectiveCustomerId,
     title: 'Payment Successful! 💳',
-    message: `Payment of ₹${amount} for booking ${bookingId} was successful via ${method.toUpperCase()}. Invoice generated.`,
+    message: `Payment of ₹${totals.total} (incl. 18% GST) for booking ${bookingId} was successful via ${method.toUpperCase()}. Invoice generated.`,
     type: 'success',
     bookingId,
     read: false,
@@ -71,7 +133,7 @@ router.post('/process', authenticateToken, (req: AuthenticatedRequest, res: Resp
     id: `notif-${Date.now()}-m-pay`,
     userId: booking.mechanicId,
     title: 'Customer Payment Received! 💰',
-    message: `₹${amount} has been collected for booking ${bookingId}. Added to your earnings.`,
+    message: `₹${totals.total} has been collected for booking ${bookingId}. Added to your earnings.`,
     type: 'success',
     bookingId,
     read: false,

@@ -1,9 +1,49 @@
+import crypto from 'crypto';
 import { Request, Response, NextFunction } from 'express';
 import jwt from 'jsonwebtoken';
 import { db } from '../services/db';
 import { User } from '../types';
 
-export const JWT_SECRET = process.env.JWT_SECRET || 'roadfix-super-secret-jwt-key-2026';
+const KNOWN_WEAK_SECRETS = new Set([
+  'roadfix-super-secret-jwt-key-2026',
+  'replace-with-strong-random-secret',
+  'secret',
+  'changeme'
+]);
+
+let ephemeralDevSecret: string | null = null;
+let warnedDevSecret = false;
+
+export function assertJwtSecretConfigured(): string {
+  const envSecret = process.env.JWT_SECRET?.trim();
+  const isProd = process.env.NODE_ENV === 'production';
+
+  if (isProd) {
+    if (!envSecret || envSecret.length < 16 || KNOWN_WEAK_SECRETS.has(envSecret)) {
+      throw new Error(
+        'FATAL: JWT_SECRET environment variable must be set to a strong random secret (min 16 characters) in production.'
+      );
+    }
+    return envSecret;
+  }
+
+  if (envSecret && envSecret.length >= 8) {
+    return envSecret;
+  }
+
+  if (!ephemeralDevSecret) {
+    ephemeralDevSecret = crypto.randomBytes(32).toString('hex');
+  }
+  if (!warnedDevSecret) {
+    warnedDevSecret = true;
+    console.warn('⚠️ JWT_SECRET not set in development; using ephemeral per-process secret.');
+  }
+  return ephemeralDevSecret;
+}
+
+export function getJwtSecret(): string {
+  return assertJwtSecretConfigured();
+}
 
 export interface AuthenticatedUser {
   id: string;
@@ -27,7 +67,7 @@ export const generateToken = (user: { id: string; email: string; role: string })
       email: user.email.toLowerCase(),
       role: user.role
     },
-    JWT_SECRET,
+    getJwtSecret(),
     { expiresIn: '30d' }
   );
 };
@@ -48,7 +88,7 @@ export const authenticateToken = (
   }
 
   try {
-    const decoded = jwt.verify(token, JWT_SECRET) as AuthenticatedUser;
+    const decoded = jwt.verify(token, getJwtSecret()) as AuthenticatedUser;
     const dbUser = db.getUser(decoded.id);
     if (!dbUser) {
       return res.status(401).json({
@@ -87,7 +127,7 @@ export const optionalAuth = (
 
   if (token) {
     try {
-      const decoded = jwt.verify(token, JWT_SECRET) as AuthenticatedUser;
+      const decoded = jwt.verify(token, getJwtSecret()) as AuthenticatedUser;
       const dbUser = db.getUser(decoded.id);
       if (dbUser && !dbUser.isBlocked) {
         req.user = {

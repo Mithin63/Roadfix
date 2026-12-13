@@ -47,6 +47,7 @@ const MainAppContent: React.FC = () => {
   const [activeTrackingBookingId, setActiveTrackingBookingId] = useState<string>('');
   const [isReviewModalOpen, setIsReviewModalOpen] = useState(false);
   const [reviewBookingId, setReviewBookingId] = useState<string>('');
+  const [reviewMechanicId, setReviewMechanicId] = useState<string | undefined>(undefined);
   const [isChatOpen, setIsChatOpen] = useState(false);
   const [chatBookingId, setChatBookingId] = useState<string>('');
 
@@ -85,8 +86,9 @@ const MainAppContent: React.FC = () => {
     setIsPaymentModalOpen(true);
   };
 
-  const handleOpenReview = (bookingId: string) => {
+  const handleOpenReview = (bookingId: string, mechanicId?: string) => {
     setReviewBookingId(bookingId);
+    setReviewMechanicId(mechanicId);
     setIsReviewModalOpen(true);
   };
 
@@ -301,7 +303,8 @@ const MainAppContent: React.FC = () => {
       />
 
       <ReviewModal
-        bookingId={reviewBookingId || 'RR-2026-00120'}
+        bookingId={reviewBookingId}
+        mechanicId={reviewMechanicId}
         isOpen={isReviewModalOpen}
         onClose={() => setIsReviewModalOpen(false)}
       />

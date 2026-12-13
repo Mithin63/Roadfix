@@ -104,16 +104,20 @@ router.get('/registrations', (_req: Request, res: Response) => {
 });
 
 // Toggle block status
-router.patch('/users/:id/block', (req: Request, res: Response) => {
+router.patch('/users/:id/block', async (req: Request, res: Response) => {
   const { id } = req.params;
   const { isBlocked } = req.body;
 
-  const updated = db.updateUser(id, { isBlocked: Boolean(isBlocked) });
-  if (!updated) {
-    return res.status(404).json({ success: false, message: 'User not found' });
-  }
+  try {
+    const updated = await db.updateUser(id, { isBlocked: Boolean(isBlocked) });
+    if (!updated) {
+      return res.status(404).json({ success: false, message: 'User not found' });
+    }
 
-  res.json({ success: true, user: sanitizeUser(updated) });
+    res.json({ success: true, user: sanitizeUser(updated) });
+  } catch (err: any) {
+    res.status(503).json({ success: false, message: err?.message || 'Database persistence error.' });
+  }
 });
 
 // Verify or reject mechanic

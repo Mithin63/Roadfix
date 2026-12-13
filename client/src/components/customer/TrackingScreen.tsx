@@ -30,7 +30,7 @@ interface TrackingScreenProps {
   bookingId?: string;
   onOpenChat: (bookingId: string) => void;
   onOpenPayment: (bookingId: string) => void;
-  onOpenReview: (bookingId: string) => void;
+  onOpenReview: (bookingId: string, mechanicId?: string) => void;
   onBackToHome: () => void;
 }
 
@@ -596,7 +596,7 @@ export const TrackingScreen: React.FC<TrackingScreenProps> = ({
                 className="w-full py-3 rounded-xl bg-[#10B981] hover:bg-emerald-400 text-[#080D1C] font-extrabold text-sm flex items-center justify-center gap-2 shadow-xl shadow-emerald-500/25 transition-transform hover:scale-[1.02]"
               >
                 <CreditCard className="w-4 h-4" />
-                <span>Repair Finished — Pay Now (₹{booking.pricing.total})</span>
+                <span>Repair Finished — Pay Now (₹{Math.round(booking.pricing.total) + Math.round(Math.round(booking.pricing.total) * 0.18)} incl. GST)</span>
               </button>
             )}
 
@@ -615,7 +615,7 @@ export const TrackingScreen: React.FC<TrackingScreenProps> = ({
                   View Digital Tax Invoice
                 </button>
                 <button
-                  onClick={() => onOpenReview(booking.id)}
+                  onClick={() => onOpenReview(booking.id, booking.mechanicId)}
                   className="w-full py-2.5 rounded-xl bg-[#FFB51B] hover:bg-[#FFD166] text-[#080D1C] font-extrabold text-xs flex items-center justify-center gap-2 btn-primary-amber"
                 >
                   Rate & Review Mechanic

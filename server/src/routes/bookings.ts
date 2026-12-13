@@ -1,6 +1,7 @@
 import { Router, Response } from 'express';
 import {
   db,
+  DatabasePersistenceError,
   isValidBookingStatus,
   isValidStatusTransition
 } from '../services/db';
@@ -419,7 +420,15 @@ router.post('/', authenticateToken, async (req: AuthenticatedRequest, res: Respo
     updatedAt: now
   };
 
-  db.createBooking(newBooking);
+  try {
+    await db.createBooking(newBooking);
+  } catch (err: any) {
+    const statusCode = err instanceof DatabasePersistenceError ? err.statusCode : 500;
+    return res.status(statusCode).json({
+      success: false,
+      message: err?.message || 'Failed to persist booking to database.'
+    });
+  }
 
   res.status(201).json({
     success: true,
@@ -429,7 +438,7 @@ router.post('/', authenticateToken, async (req: AuthenticatedRequest, res: Respo
 });
 
 // Mechanic pre-dispatch equipment confirmation
-router.post('/:id/confirm-equipment', authenticateToken, (req: AuthenticatedRequest, res: Response) => {
+router.post('/:id/confirm-equipment', authenticateToken, async (req: AuthenticatedRequest, res: Response) => {
   const { id } = req.params;
   const caller = req.user!;
   const booking = db.getBooking(id);
@@ -480,14 +489,19 @@ router.post('/:id/confirm-equipment', authenticateToken, (req: AuthenticatedRequ
     });
   }
 
-  const updated = db.updateBooking(id, {
-    equipmentChecklist: updatedChecklist,
-    equipmentConfirmed: unconfirmed.length === 0 || Boolean(acknowledgeMissing),
-    equipmentConfirmedAt: now,
-    missingEquipment: unconfirmed
-  });
+  try {
+    const updated = await db.updateBooking(id, {
+      equipmentChecklist: updatedChecklist,
+      equipmentConfirmed: unconfirmed.length === 0 || Boolean(acknowledgeMissing),
+      equipmentConfirmedAt: now,
+      missingEquipment: unconfirmed
+    });
 
-  res.json({ success: true, booking: enrichBookingWithLiveTelemetry(updated!) });
+    res.json({ success: true, booking: enrichBookingWithLiveTelemetry(updated!) });
+  } catch (err: any) {
+    const statusCode = err instanceof DatabasePersistenceError ? err.statusCode : 500;
+    return res.status(statusCode).json({ success: false, message: err?.message || 'Failed to persist equipment confirmation.' });
+  }
 });
 
 // Update booking status (supports both PATCH and PUT with strict transition validation)
@@ -560,11 +574,16 @@ const handleStatusUpdate = async (req: AuthenticatedRequest, res: Response) => {
       confirmed: confirmedSet.has(item.name.toLowerCase()),
       confirmedAt: confirmedSet.has(item.name.toLowerCase()) ? now : item.confirmedAt
     }));
-    db.updateBooking(id, {
-      equipmentChecklist: updatedChecklist,
-      equipmentConfirmed: true,
-      equipmentConfirmedAt: now
-    });
+    try {
+      await db.updateBooking(id, {
+        equipmentChecklist: updatedChecklist,
+        equipmentConfirmed: true,
+        equipmentConfirmedAt: now
+      });
+    } catch (err: any) {
+      const statusCode = err instanceof DatabasePersistenceError ? err.statusCode : 500;
+      return res.status(statusCode).json({ success: false, message: err?.message || 'Failed to persist equipment update.' });
+    }
   }
 
   // Validate mechanic coordinates if supplied
@@ -582,12 +601,13 @@ const handleStatusUpdate = async (req: AuthenticatedRequest, res: Response) => {
 
   let updated: Booking | undefined;
   try {
-    updated = db.updateBookingStatus(id, status as BookingStatus, note, {
+    updated = await db.updateBookingStatus(id, status as BookingStatus, note, {
       id: caller.id,
       role: caller.role
     });
   } catch (err: any) {
-    return res.status(400).json({ success: false, message: err.message });
+    const statusCode = err instanceof DatabasePersistenceError ? err.statusCode : 400;
+    return res.status(statusCode).json({ success: false, message: err.message });
   }
 
   if (!updated) {
@@ -603,19 +623,24 @@ const handleStatusUpdate = async (req: AuthenticatedRequest, res: Response) => {
       updated.customerLng,
       ['en_route', 'travelling', 'arrived'].includes(status) ? 0 : 2
     );
-    updated = db.updateBooking(id, {
-      mechanicLat: validMechCoords.lat,
-      mechanicLng: validMechCoords.lng,
-      mechanicLocationUpdatedAt: now,
-      mechanicGpsStatus: 'live',
-      straightLineDistanceKm: route.straightLineDistanceKm,
-      roadDistanceKm: route.roadDistanceKm,
-      distanceKm: route.roadDistanceKm,
-      etaMinutes: status === 'arrived' ? 0 : route.etaMinutes,
-      distanceSource: route.distanceSource,
-      etaSource: route.etaSource,
-      routeGeometry: route.routeGeometry
-    }) || updated;
+    try {
+      updated = (await db.updateBooking(id, {
+        mechanicLat: validMechCoords.lat,
+        mechanicLng: validMechCoords.lng,
+        mechanicLocationUpdatedAt: now,
+        mechanicGpsStatus: 'live',
+        straightLineDistanceKm: route.straightLineDistanceKm,
+        roadDistanceKm: route.roadDistanceKm,
+        distanceKm: route.roadDistanceKm,
+        etaMinutes: status === 'arrived' ? 0 : route.etaMinutes,
+        distanceSource: route.distanceSource,
+        etaSource: route.etaSource,
+        routeGeometry: route.routeGeometry
+      })) || updated;
+    } catch (err: any) {
+      const statusCode = err instanceof DatabasePersistenceError ? err.statusCode : 500;
+      return res.status(statusCode).json({ success: false, message: err?.message || 'Failed to persist mechanic coordinates.' });
+    }
     db.updateMechanicProfile(updated.mechanicId, {
       currentLat: validMechCoords.lat,
       currentLng: validMechCoords.lng,

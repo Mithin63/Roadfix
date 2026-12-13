@@ -25,11 +25,15 @@ import {
   INITIAL_EMERGENCY_CONTACTS,
   INITIAL_COMPLAINTS
 } from '../data/seeds';
-import { db } from '../services/db';
+import { db, computeInvoiceTotals } from '../services/db';
 
 let isMongoConnected = false;
 let lastMongoError: string | null = null;
 let lastMongoSyncAt: string | null = null;
+
+export const isProductionStrictMongo = (): boolean => {
+  return process.env.NODE_ENV === 'production' || process.env.STRICT_MONGO_PERSISTENCE === 'true';
+};
 
 // Helper to mask MongoDB URI credentials for secure logging
 export const maskMongoUri = (uri: string): string => {
@@ -63,29 +67,46 @@ mongoose.connection.on('disconnected', () => {
 export const getDatabaseStatus = () => {
   const connected = isDatabaseConnected();
   const hasEnvUri = Boolean(process.env.MONGODB_URI && process.env.MONGODB_URI.trim());
+  const strict = isProductionStrictMongo();
   return {
     mongoConnected: connected,
-    persistenceMode: connected ? 'mongodb' : 'temporary_local_fallback',
+    persistenceMode: connected ? 'mongodb' : strict ? 'unavailable_strict' : 'development_local_fallback',
     isPermanent: connected,
+    strictMode: strict,
     uriConfigured: hasEnvUri,
-    uriSource: hasEnvUri ? 'env:MONGODB_URI' : 'default_localhost',
+    uriSource: hasEnvUri ? 'env:MONGODB_URI' : 'unset',
     lastError: connected ? null : lastMongoError,
     lastSyncAt: lastMongoSyncAt,
     lastWriteError: db.getLastMongoWriteError(),
     warning: connected
       ? null
-      : 'MongoDB is NOT connected. Data is only stored in temporary local JSON fallback and will not persist across ephemeral container restarts.'
+      : strict
+      ? 'MongoDB is disconnected while strict production persistence is active. Write operations will fail until MongoDB Atlas connects.'
+      : 'MongoDB is NOT connected. Development mode is using local JSON fallback storage.'
   };
 };
 
 export const connectMongoDB = async (): Promise<boolean> => {
-  const envUri = process.env.MONGODB_URI?.trim();
-  const uri = envUri || 'mongodb://127.0.0.1:27017/roadfix';
-  const masked = maskMongoUri(uri);
+  const uri = process.env.MONGODB_URI?.trim();
+  const strict = isProductionStrictMongo();
 
-  if (!envUri && process.env.NODE_ENV === 'production') {
-    console.error('❌ MONGODB_URI environment variable is not set in production! Falling back to localhost will fail on Render.');
+  if (!uri) {
+    lastMongoError = 'MONGODB_URI environment variable is not configured.';
+    if (strict) {
+      throw new Error('FATAL: MONGODB_URI environment variable is required in production. Silent JSON fallback is disabled.');
+    }
+    console.warn('\n⚠️ MONGODB_URI is not set. Running in development local JSON fallback mode.');
+    console.warn('👉 Set MONGODB_URI in server/.env or Render environment variables for MongoDB Atlas persistence.\n');
+    isMongoConnected = false;
+    return false;
   }
+
+  if (process.env.NODE_ENV === 'production' && /^mongodb:\/\/(127\.0\.0\.1|localhost)/i.test(uri)) {
+    lastMongoError = 'Localhost MongoDB URI is not permitted in production.';
+    throw new Error('FATAL: Localhost MONGODB_URI cannot be used in production. Configure a MongoDB Atlas URI.');
+  }
+
+  const masked = maskMongoUri(uri);
 
   try {
     mongoose.set('strictQuery', false);
@@ -98,7 +119,7 @@ export const connectMongoDB = async (): Promise<boolean> => {
     lastMongoError = null;
     console.log(`\n========================================`);
     console.log(`🍃 Connected to MongoDB successfully!`);
-    console.log(`📌 MongoDB URI (${envUri ? 'MONGODB_URI' : 'default'}): ${masked}`);
+    console.log(`📌 MongoDB URI (MONGODB_URI): ${masked}`);
     console.log(`========================================\n`);
 
     // Safely back up local store before reconciling/migrating with MongoDB
@@ -116,8 +137,10 @@ export const connectMongoDB = async (): Promise<boolean> => {
     isMongoConnected = false;
     lastMongoError = sanitizeDbError(err?.message || 'Unable to connect to MongoDB');
     console.error(`\n❌ MongoDB connection failed for ${masked}: ${lastMongoError}`);
-    console.warn(`⚠️ WARNING: Running in TEMPORARY LOCAL JSON FALLBACK mode. Changes are NOT persisted to MongoDB.`);
-    console.warn(`👉 Set a valid MONGODB_URI in Render environment variables or server/.env for permanent persistence.\n`);
+    if (strict) {
+      throw new Error(`FATAL: Could not connect to MongoDB in strict/production mode (${lastMongoError}).`);
+    }
+    console.warn(`⚠️ WARNING: Development mode running in LOCAL JSON FALLBACK. Changes are NOT persisted to MongoDB.\n`);
     return false;
   }
 };
@@ -139,8 +162,6 @@ export async function seedOrMigrateMongoDB(): Promise<void> {
     const bookingCount = await BookingModel.countDocuments();
 
     if (userCount === 0 && bookingCount === 0) {
-      // Prefer existing in-memory/JSON store records (preserving registered users & bookings),
-      // falling back to INITIAL_* seeds if empty.
       const existingUsers = db.getAllUsers();
       const usersToInsert = (existingUsers.length > 0 ? existingUsers : INITIAL_USERS).map(u => ({
         ...u,
@@ -183,7 +204,6 @@ export async function seedOrMigrateMongoDB(): Promise<void> {
       if (contactsToInsert.length > 0) await EmergencyContactModel.insertMany(contactsToInsert, { ordered: false }).catch(e => console.error('Contact migration warning:', sanitizeDbError(e.message)));
       if (complaintsToInsert.length > 0) await ComplaintModel.insertMany(complaintsToInsert, { ordered: false }).catch(e => console.error('Complaint migration warning:', sanitizeDbError(e.message)));
 
-      // Migrate invoices, payments, chat messages
       const existingInvoices = db.getAllInvoices();
       for (const inv of existingInvoices) {
         await InvoiceModel.findOneAndUpdate({ invoiceNumber: inv.invoiceNumber }, inv, { upsert: true }).catch(e => console.error('Invoice migration error:', sanitizeDbError(e.message)));
@@ -198,11 +218,11 @@ export async function seedOrMigrateMongoDB(): Promise<void> {
         }
       }
 
-      // Ensure completed bookings have invoices/payments
       const completedBookings = (bookingsToInsert as any[]).filter(b =>
         b.status === 'payment_completed' || b.pricing?.isFinal
       );
       for (const b of completedBookings) {
+        const totals = computeInvoiceTotals(b.pricing);
         const invNum = `INV-${b.id.replace('RR-', '')}`;
         if (!db.invoices.has(invNum)) {
           const inv = {
@@ -222,9 +242,9 @@ export async function seedOrMigrateMongoDB(): Promise<void> {
               { description: `Travel & Dispatch Fee (${b.distanceKm} km)`, amount: b.pricing.travelCharge },
               { description: 'On-site Technical Labour', amount: b.pricing.labour }
             ],
-            subtotal: b.pricing.total,
-            tax: Math.round(b.pricing.total * 0.18),
-            total: Math.round(b.pricing.total * 1.18),
+            subtotal: totals.subtotal,
+            tax: totals.tax,
+            total: totals.total,
             paymentMethod: 'UPI / Digital Payment',
             paymentStatus: 'paid' as const,
             paidAt: b.completedAt || b.createdAt
@@ -238,7 +258,7 @@ export async function seedOrMigrateMongoDB(): Promise<void> {
             bookingId: b.id,
             customerId: b.customerId,
             mechanicId: b.mechanicId,
-            amount: Math.round(b.pricing.total * 1.18),
+            amount: totals.total,
             method: 'upi' as const,
             transactionRef: `RR-TXN-${b.id.replace(/[^0-9]/g, '')}`,
             status: 'success' as const,
@@ -258,5 +278,4 @@ export async function seedOrMigrateMongoDB(): Promise<void> {
   }
 }
 
-// Keep alias for backward compatibility
 export const seedMongoDBIfEmpty = seedOrMigrateMongoDB;

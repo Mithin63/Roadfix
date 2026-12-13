@@ -1,6 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import mongoose from 'mongoose';
+import bcrypt from 'bcryptjs';
 import {
   User,
   UserRole,
@@ -76,16 +77,45 @@ export const TERMINAL_BOOKING_STATUSES: BookingStatus[] = [
   'cancelled'
 ];
 
+export class DatabasePersistenceError extends Error {
+  public statusCode: number;
+  constructor(message: string, statusCode: number = 503) {
+    super(message);
+    this.name = 'DatabasePersistenceError';
+    this.statusCode = statusCode;
+  }
+}
+
+export function computeInvoiceTotals(pricing: Booking['pricing']): {
+  subtotal: number;
+  tax: number;
+  total: number;
+} {
+  const subtotal = Math.max(
+    0,
+    Math.round(
+      (Number(pricing.baseService) || 0) +
+        (Number(pricing.travelCharge) || 0) +
+        (Number(pricing.labour) || 0) +
+        (Number(pricing.parts) || 0) +
+        (Number(pricing.additionalCharges) || 0)
+    )
+  );
+  const tax = Math.round(subtotal * 0.18);
+  const total = subtotal + tax;
+  return { subtotal, tax, total };
+}
+
 export const VALID_STATUS_TRANSITIONS: Record<BookingStatus, BookingStatus[]> = {
   requested: ['accepted', 'cancelled'],
-  accepted: ['preparing_equipment', 'en_route', 'travelling', 'arrived', 'cancelled'],
-  preparing_equipment: ['en_route', 'travelling', 'arrived', 'cancelled'],
+  accepted: ['preparing_equipment', 'en_route', 'travelling', 'cancelled'],
+  preparing_equipment: ['en_route', 'travelling', 'cancelled'],
   en_route: ['arrived', 'cancelled'],
   travelling: ['arrived', 'cancelled'],
-  arrived: ['diagnosis_started', 'in_progress', 'repair_in_progress', 'completed', 'repair_completed', 'cancelled'],
-  diagnosis_started: ['in_progress', 'repair_in_progress', 'completed', 'repair_completed', 'cancelled'],
-  in_progress: ['completed', 'repair_completed', 'payment_completed', 'cancelled'],
-  repair_in_progress: ['completed', 'repair_completed', 'payment_completed', 'cancelled'],
+  arrived: ['diagnosis_started', 'in_progress', 'repair_in_progress', 'cancelled'],
+  diagnosis_started: ['in_progress', 'repair_in_progress', 'cancelled'],
+  in_progress: ['completed', 'repair_completed', 'cancelled'],
+  repair_in_progress: ['completed', 'repair_completed', 'cancelled'],
   completed: ['payment_completed'],
   repair_completed: ['completed', 'payment_completed'],
   payment_completed: [],
@@ -151,6 +181,31 @@ class DatabaseStore {
         this.lastMongoWriteError = `${operation}: ${safeMsg}`;
         console.error(`[DatabaseStore] MongoDB persistence failed (${operation}):`, safeMsg);
       });
+  }
+
+  private async persistToMongoStrict(operation: string, fn: () => Promise<any>): Promise<void> {
+    const strict = process.env.NODE_ENV === 'production' || process.env.STRICT_MONGO_PERSISTENCE === 'true';
+    const isConnected = mongoose.connection.readyState === 1;
+
+    if (!isConnected) {
+      if (strict) {
+        const msg = `Database unavailable: cannot persist ${operation} without MongoDB connection.`;
+        this.lastMongoWriteError = msg;
+        throw new DatabasePersistenceError(msg, 503);
+      }
+      return;
+    }
+
+    try {
+      await fn();
+      this.lastMongoWriteError = null;
+    } catch (err: any) {
+      const safeMsg = (err?.message || 'MongoDB write failed')
+        .replace(/mongodb(\+srv)?:\/\/[^\s'"]+/gi, 'mongodb://<redacted>');
+      this.lastMongoWriteError = `${operation}: ${safeMsg}`;
+      console.error(`[DatabaseStore] MongoDB strict persistence failed (${operation}):`, safeMsg);
+      throw new DatabasePersistenceError(`Failed to persist ${operation} to database.`, 503);
+    }
   }
 
   public createBackupSnapshot(reason: string = 'manual'): string | null {
@@ -445,27 +500,33 @@ class DatabaseStore {
     return list;
   }
 
-  createUser(user: User): User {
-    if (!user.password) user.password = 'password123';
-    this.users.set(user.id, user);
-    this.saveToFile();
+  async createUser(user: User): Promise<User> {
+    const rawPw = user.password || 'password123';
+    const hashedPw = rawPw.startsWith('$2a$') || rawPw.startsWith('$2b$')
+      ? rawPw
+      : bcrypt.hashSync(rawPw, 10);
+    const toSave: User = { ...user, password: hashedPw };
 
-    this.persistToMongo('createUser', () =>
-      UserModel.findOneAndUpdate({ id: user.id }, user, { upsert: true, returnDocument: 'after' })
+    await this.persistToMongoStrict('createUser', () =>
+      UserModel.findOneAndUpdate({ id: toSave.id }, toSave, { upsert: true, returnDocument: 'after' })
     );
-    return user;
+
+    this.users.set(toSave.id, toSave);
+    this.saveToFile();
+    return toSave;
   }
 
-  updateUser(id: string, updates: Partial<User>): User | undefined {
+  async updateUser(id: string, updates: Partial<User>): Promise<User | undefined> {
     const existing = this.users.get(id);
     if (!existing) return undefined;
     const updated = { ...existing, ...updates };
-    this.users.set(id, updated);
-    this.saveToFile();
 
-    this.persistToMongo('updateUser', () =>
+    await this.persistToMongoStrict('updateUser', () =>
       UserModel.findOneAndUpdate({ id }, updated, { upsert: true, returnDocument: 'after' })
     );
+
+    this.users.set(id, updated);
+    this.saveToFile();
     return updated;
   }
 
@@ -625,10 +686,12 @@ class DatabaseStore {
     });
   }
 
-  createBooking(booking: Booking): Booking {
-    this.bookings.set(booking.id, booking);
+  async createBooking(booking: Booking): Promise<Booking> {
+    // Guard against duplicate booking ID or concurrent active booking for same customer/vehicle
+    if (this.bookings.has(booking.id)) {
+      throw new Error(`Duplicate booking ID '${booking.id}'.`);
+    }
 
-    // Initial system chat message
     const initialChat: ChatMessage = {
       id: `msg-${booking.id}-init`,
       bookingId: booking.id,
@@ -637,12 +700,15 @@ class DatabaseStore {
       text: `Breakdown reported for ${booking.vehicleInfo.make} ${booking.vehicleInfo.model}. Request dispatched to ${booking.mechanicName || 'mechanic'}.`,
       timestamp: booking.createdAt
     };
-    this.chatMessages.set(booking.id, [initialChat]);
-    this.persistToMongo('createInitialChat', () =>
-      ChatMessageModel.findOneAndUpdate({ id: initialChat.id }, initialChat, { upsert: true, returnDocument: 'after' })
-    );
 
-    // Send notification to mechanic
+    await this.persistToMongoStrict('createBooking', async () => {
+      await BookingModel.findOneAndUpdate({ id: booking.id }, booking, { upsert: true, returnDocument: 'after' });
+      await ChatMessageModel.findOneAndUpdate({ id: initialChat.id }, initialChat, { upsert: true, returnDocument: 'after' });
+    });
+
+    this.bookings.set(booking.id, booking);
+    this.chatMessages.set(booking.id, [initialChat]);
+
     this.addNotification({
       id: `notif-${Date.now()}-m`,
       userId: booking.mechanicId,
@@ -655,80 +721,89 @@ class DatabaseStore {
     });
 
     this.saveToFile();
-    this.persistToMongo('createBooking', () =>
-      BookingModel.findOneAndUpdate({ id: booking.id }, booking, { upsert: true, returnDocument: 'after' })
-    );
     return booking;
   }
 
-  updateBooking(id: string, updates: Partial<Booking>): Booking | undefined {
+  async updateBooking(id: string, updates: Partial<Booking>): Promise<Booking | undefined> {
     const existing = this.bookings.get(id);
     if (!existing) return undefined;
     const updated = { ...existing, ...updates, updatedAt: new Date().toISOString() };
-    this.bookings.set(id, updated);
-    this.saveToFile();
-    this.persistToMongo('updateBooking', () =>
+
+    await this.persistToMongoStrict('updateBooking', () =>
       BookingModel.findOneAndUpdate({ id }, updated, { upsert: true, returnDocument: 'after' })
     );
+
+    this.bookings.set(id, updated);
+    this.saveToFile();
     return updated;
   }
 
-  updateBookingStatus(
+  async updateBookingStatus(
     id: string,
     status: BookingStatus,
     note?: string,
     actor?: { id?: string; role?: UserRole | 'system' }
-  ): Booking | undefined {
-    const booking = this.bookings.get(id);
-    if (!booking) return undefined;
+  ): Promise<Booking | undefined> {
+    const existing = this.bookings.get(id);
+    if (!existing) return undefined;
 
-    if (!isValidStatusTransition(booking.status, status)) {
-      throw new Error(`Invalid booking status transition from '${booking.status}' to '${status}'.`);
+    if (!isValidStatusTransition(existing.status, status)) {
+      throw new Error(`Invalid booking status transition from '${existing.status}' to '${status}'.`);
     }
 
     const now = new Date().toISOString();
-    booking.status = status;
-    booking.updatedAt = now;
-    booking.timeline.push({
+    const updated: Booking = {
+      ...existing,
       status,
-      timestamp: now,
-      note: note || `Status updated to ${status.replace(/_/g, ' ')}`,
-      updatedBy: actor?.id,
-      actorRole: actor?.role || 'system'
-    });
+      updatedAt: now,
+      completedAt:
+        status === 'completed' || status === 'repair_completed' || status === 'payment_completed'
+          ? now
+          : existing.completedAt,
+      timeline: [
+        ...(existing.timeline || []),
+        {
+          status,
+          timestamp: now,
+          note: note || `Status updated to ${status.replace(/_/g, ' ')}`,
+          updatedBy: actor?.id,
+          actorRole: actor?.role || 'system'
+        }
+      ]
+    };
 
-    if (status === 'completed' || status === 'repair_completed' || status === 'payment_completed') {
-      booking.completedAt = now;
-    }
-
-    // Add chat alert for status
-    this.addChatMessage(id, {
+    const statusMsg: ChatMessage = {
       id: `msg-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
       bookingId: id,
       senderId: 'system',
       senderRole: 'system',
       text: `Status update: ${status.replace(/_/g, ' ').toUpperCase()}${note ? ` - ${note}` : ''}`,
       timestamp: now
+    };
+
+    await this.persistToMongoStrict('updateBookingStatus', async () => {
+      await BookingModel.findOneAndUpdate({ id }, updated, { upsert: true, returnDocument: 'after' });
+      await ChatMessageModel.findOneAndUpdate({ id: statusMsg.id }, statusMsg, { upsert: true, returnDocument: 'after' });
     });
 
-    // Notify customer
+    this.bookings.set(id, updated);
+    const chatList = this.chatMessages.get(id) || [];
+    chatList.push(statusMsg);
+    this.chatMessages.set(id, chatList);
+
     this.addNotification({
       id: `notif-${Date.now()}-c`,
-      userId: booking.customerId,
-      title: `Update on Booking ${booking.id}`,
+      userId: updated.customerId,
+      title: `Update on Booking ${updated.id}`,
       message: `Job status updated to ${status.replace(/_/g, ' ')}`,
       type: 'info',
-      bookingId: booking.id,
+      bookingId: updated.id,
       read: false,
       createdAt: now
     });
 
-    this.bookings.set(id, booking);
     this.saveToFile();
-    this.persistToMongo('updateBookingStatus', () =>
-      BookingModel.findOneAndUpdate({ id }, booking, { upsert: true, returnDocument: 'after' })
-    );
-    return booking;
+    return updated;
   }
 
   addSparePartToBooking(bookingId: string, part: SparePart): Booking | undefined {
@@ -852,81 +927,116 @@ class DatabaseStore {
     return invoice;
   }
 
-  createPayment(payment: Payment): Payment {
-    this.payments.set(payment.id, payment);
-    this.persistToMongo('createPayment', () =>
-      PaymentModel.findOneAndUpdate({ id: payment.id }, payment, { upsert: true, returnDocument: 'after' })
+  hasSuccessfulPaymentForBooking(bookingId: string): boolean {
+    return Array.from(this.payments.values()).some(
+      p => p.bookingId === bookingId && p.status === 'success'
     );
+  }
 
-    // Mark booking payment completed
-    const booking = this.bookings.get(payment.bookingId);
-    if (booking) {
-      booking.pricing.isFinal = true;
-      if (isValidStatusTransition(booking.status, 'payment_completed')) {
-        this.updateBookingStatus(
-          payment.bookingId,
-          'payment_completed',
-          `Payment of ₹${payment.amount} settled via ${payment.method.toUpperCase()}`,
-          { id: payment.customerId, role: 'customer' }
-        );
-      } else {
-        booking.status = 'payment_completed';
-        booking.completedAt = new Date().toISOString();
-        this.bookings.set(booking.id, booking);
-        this.persistToMongo('finalizeBookingPayment', () =>
-          BookingModel.findOneAndUpdate({ id: booking.id }, booking, { upsert: true, returnDocument: 'after' })
-        );
-      }
-
-      // Update mechanic earnings
-      const mechProfile = this.mechanics.get(booking.mechanicId);
-      if (mechProfile) {
-        mechProfile.todayEarnings += payment.amount;
-        mechProfile.totalEarnings += payment.amount;
-        mechProfile.totalRepairs += 1;
-        this.mechanics.set(booking.mechanicId, mechProfile);
-        this.persistToMongo('updateMechanicEarnings', () =>
-          MechanicProfileModel.findOneAndUpdate({ userId: booking.mechanicId }, mechProfile, { upsert: true, returnDocument: 'after' })
-        );
-      }
-
-      // Generate invoice
-      const inv: Invoice = {
-        invoiceNumber: `INV-${booking.id.replace('RR-', '')}`,
-        bookingId: booking.id,
-        customerId: booking.customerId,
-        customerName: booking.customerName,
-        customerPhone: booking.customerPhone,
-        mechanicId: booking.mechanicId,
-        mechanicName: booking.mechanicName || 'Certified Mechanic',
-        mechanicWorkshop: mechProfile?.workshopName || 'Roadfix Mobile Care',
-        vehicleInfo: `${booking.vehicleInfo.make} ${booking.vehicleInfo.model} (${booking.vehicleInfo.regNo})`,
-        serviceDate: new Date().toISOString(),
-        breakdownSummary: booking.problemDescription,
-        items: [
-          { description: 'Emergency Roadside Inspection & Base Callout', amount: booking.pricing.baseService },
-          { description: `Travel & Dispatch Fee (${booking.distanceKm} km)`, amount: booking.pricing.travelCharge },
-          { description: 'On-site Technical Labour', amount: booking.pricing.labour },
-          ...booking.spareParts.map(p => ({ description: `${p.name} (Qty: ${p.quantity})`, amount: p.price * p.quantity })),
-          ...booking.additionalCharges.filter(c => c.approvedByCustomer).map(c => ({ description: c.description, amount: c.amount }))
-        ],
-        subtotal: booking.pricing.total,
-        tax: Math.round(booking.pricing.total * 0.18),
-        total: Math.round(booking.pricing.total * 1.18),
-        paymentMethod: payment.method.toUpperCase(),
-        paymentStatus: 'paid',
-        paidAt: payment.paidAt
-      };
-      this.invoices.set(inv.invoiceNumber, inv);
-      this.persistToMongo('createInvoiceForPayment', () =>
-        InvoiceModel.findOneAndUpdate({ invoiceNumber: inv.invoiceNumber }, inv, { upsert: true, returnDocument: 'after' })
-      );
+  async createPayment(payment: Payment): Promise<Payment> {
+    if (this.hasSuccessfulPaymentForBooking(payment.bookingId)) {
+      throw new Error(`Payment already recorded for booking ${payment.bookingId}.`);
     }
+
+    const existingBooking = this.bookings.get(payment.bookingId);
+    if (!existingBooking) {
+      throw new Error(`Booking ${payment.bookingId} not found.`);
+    }
+
+    if (!isValidStatusTransition(existingBooking.status, 'payment_completed')) {
+      throw new Error(`Booking ${payment.bookingId} in status '${existingBooking.status}' is not eligible for payment.`);
+    }
+
+    const totals = computeInvoiceTotals(existingBooking.pricing);
+    const verifiedPayment: Payment = {
+      ...payment,
+      amount: totals.total
+    };
+
+    const now = new Date().toISOString();
+    const updatedBooking: Booking = {
+      ...existingBooking,
+      status: 'payment_completed',
+      updatedAt: now,
+      completedAt: existingBooking.completedAt || now,
+      pricing: {
+        ...existingBooking.pricing,
+        total: totals.subtotal,
+        isFinal: true
+      },
+      timeline: [
+        ...(existingBooking.timeline || []),
+        {
+          status: 'payment_completed',
+          timestamp: now,
+          note: `Payment of ₹${verifiedPayment.amount} (incl. ₹${totals.tax} GST) settled via ${verifiedPayment.method.toUpperCase()}`,
+          updatedBy: verifiedPayment.customerId,
+          actorRole: 'customer'
+        }
+      ]
+    };
+
+    const mechProfile = this.mechanics.get(existingBooking.mechanicId);
+    const updatedMechProfile = mechProfile
+      ? {
+          ...mechProfile,
+          todayEarnings: mechProfile.todayEarnings + verifiedPayment.amount,
+          totalEarnings: mechProfile.totalEarnings + verifiedPayment.amount,
+          totalRepairs: mechProfile.totalRepairs + 1
+        }
+      : undefined;
+
+    const inv: Invoice = {
+      invoiceNumber: `INV-${existingBooking.id.replace('RR-', '')}`,
+      bookingId: existingBooking.id,
+      customerId: existingBooking.customerId,
+      customerName: existingBooking.customerName,
+      customerPhone: existingBooking.customerPhone,
+      mechanicId: existingBooking.mechanicId,
+      mechanicName: existingBooking.mechanicName || 'Certified Mechanic',
+      mechanicWorkshop: updatedMechProfile?.workshopName || 'Roadfix Mobile Care',
+      vehicleInfo: `${existingBooking.vehicleInfo.make} ${existingBooking.vehicleInfo.model} (${existingBooking.vehicleInfo.regNo})`,
+      serviceDate: now,
+      breakdownSummary: existingBooking.problemDescription,
+      items: [
+        { description: 'Emergency Roadside Inspection & Base Callout', amount: existingBooking.pricing.baseService },
+        { description: `Travel & Dispatch Fee (${existingBooking.distanceKm} km)`, amount: existingBooking.pricing.travelCharge },
+        { description: 'On-site Technical Labour', amount: existingBooking.pricing.labour },
+        ...existingBooking.spareParts.map(p => ({ description: `${p.name} (Qty: ${p.quantity})`, amount: p.price * p.quantity })),
+        ...existingBooking.additionalCharges.filter(c => c.approvedByCustomer).map(c => ({ description: c.description, amount: c.amount }))
+      ],
+      subtotal: totals.subtotal,
+      tax: totals.tax,
+      total: totals.total,
+      paymentMethod: verifiedPayment.method.toUpperCase(),
+      paymentStatus: 'paid',
+      paidAt: verifiedPayment.paidAt
+    };
+
+    await this.persistToMongoStrict('createPayment', async () => {
+      await PaymentModel.findOneAndUpdate({ id: verifiedPayment.id }, verifiedPayment, { upsert: true, returnDocument: 'after' });
+      await BookingModel.findOneAndUpdate({ id: updatedBooking.id }, updatedBooking, { upsert: true, returnDocument: 'after' });
+      if (updatedMechProfile) {
+        await MechanicProfileModel.findOneAndUpdate({ userId: updatedBooking.mechanicId }, updatedMechProfile, { upsert: true, returnDocument: 'after' });
+      }
+      await InvoiceModel.findOneAndUpdate({ invoiceNumber: inv.invoiceNumber }, inv, { upsert: true, returnDocument: 'after' });
+    });
+
+    this.payments.set(verifiedPayment.id, verifiedPayment);
+    this.bookings.set(updatedBooking.id, updatedBooking);
+    if (updatedMechProfile) {
+      this.mechanics.set(updatedBooking.mechanicId, updatedMechProfile);
+    }
+    this.invoices.set(inv.invoiceNumber, inv);
     this.saveToFile();
-    return payment;
+    return verifiedPayment;
   }
 
   // Reviews
+  getReviewByBookingId(bookingId: string): Review | undefined {
+    return Array.from(this.reviews.values()).find(r => r.bookingId === bookingId);
+  }
+
   getReviewsByMechanic(mechanicId: string): Review[] {
     return Array.from(this.reviews.values()).filter(r => r.mechanicId === mechanicId);
   }
@@ -935,25 +1045,34 @@ class DatabaseStore {
     return Array.from(this.reviews.values());
   }
 
-  addReview(review: Review): Review {
-    this.reviews.set(review.id, review);
-    this.persistToMongo('addReview', () =>
-      ReviewModel.findOneAndUpdate({ id: review.id }, review, { upsert: true, returnDocument: 'after' })
-    );
-
-    // Update mechanic average rating
-    const mechReviews = this.getReviewsByMechanic(review.mechanicId);
-    const avg = mechReviews.reduce((sum, r) => sum + r.overallRating, 0) / mechReviews.length;
-    const profile = this.mechanics.get(review.mechanicId);
-    if (profile) {
-      profile.rating = Math.round(avg * 10) / 10;
-      profile.reviewCount = mechReviews.length;
-      this.mechanics.set(review.mechanicId, profile);
-      this.persistToMongo('updateMechanicRating', () =>
-        MechanicProfileModel.findOneAndUpdate({ userId: review.mechanicId }, profile, { upsert: true, returnDocument: 'after' })
-      );
+  async addReview(review: Review): Promise<Review> {
+    if (this.getReviewByBookingId(review.bookingId)) {
+      throw new Error(`A review has already been submitted for booking ${review.bookingId}.`);
     }
 
+    const existingMechReviews = this.getReviewsByMechanic(review.mechanicId);
+    const combined = [...existingMechReviews, review];
+    const avg = combined.reduce((sum, r) => sum + r.overallRating, 0) / combined.length;
+    const profile = this.mechanics.get(review.mechanicId);
+    const updatedProfile = profile
+      ? {
+          ...profile,
+          rating: Math.round(avg * 10) / 10,
+          reviewCount: combined.length
+        }
+      : undefined;
+
+    await this.persistToMongoStrict('addReview', async () => {
+      await ReviewModel.findOneAndUpdate({ id: review.id }, review, { upsert: true, returnDocument: 'after' });
+      if (updatedProfile) {
+        await MechanicProfileModel.findOneAndUpdate({ userId: review.mechanicId }, updatedProfile, { upsert: true, returnDocument: 'after' });
+      }
+    });
+
+    this.reviews.set(review.id, review);
+    if (updatedProfile) {
+      this.mechanics.set(review.mechanicId, updatedProfile);
+    }
     this.saveToFile();
     return review;
   }

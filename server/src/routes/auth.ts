@@ -1,6 +1,6 @@
 import { Router, Request, Response } from 'express';
 import bcrypt from 'bcryptjs';
-import { db } from '../services/db';
+import { db, DatabasePersistenceError } from '../services/db';
 import { getDatabaseStatus } from '../config/database';
 import { User } from '../types';
 import {
@@ -10,9 +10,41 @@ import {
   sanitizeUser,
   AuthenticatedRequest
 } from '../middleware/auth';
+import { createRateLimiter } from '../middleware/rateLimit';
 import { validateCoordinates } from '../services/routingService';
 
 const router = Router();
+
+const loginRateLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  maxRequests: 5,
+  keyPrefix: 'auth-login',
+  keyGenerator: (req) => {
+    const ip = req.ip || req.socket.remoteAddress || 'unknown';
+    const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : 'anon';
+    return `${ip}:${email}`;
+  },
+  message: 'Too many login attempts for this account. Please wait 15 minutes before trying again.'
+});
+
+const resetPasswordRateLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  maxRequests: 5,
+  keyPrefix: 'auth-reset',
+  keyGenerator: (req) => {
+    const ip = req.ip || req.socket.remoteAddress || 'unknown';
+    const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : 'anon';
+    return `${ip}:${email}`;
+  },
+  message: 'Too many password reset attempts. Please wait 15 minutes before trying again.'
+});
+
+const registerRateLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  maxRequests: 20,
+  keyPrefix: 'auth-register',
+  message: 'Too many registration attempts from this IP. Please try again later.'
+});
 
 // Demo users endpoint disabled - direct demo logins are not permitted
 router.get('/demo-users', (_req: Request, res: Response) => {
@@ -23,7 +55,7 @@ router.get('/demo-users', (_req: Request, res: Response) => {
 });
 
 // Login - Authenticates against registered users in the database using bcrypt & JWT
-router.post('/login', (req: Request, res: Response) => {
+router.post('/login', loginRateLimiter, async (req: Request, res: Response) => {
   const { email, password } = req.body;
   if (!email || !email.trim()) {
     return res.status(400).json({ success: false, message: 'Email address is required.' });
@@ -38,7 +70,7 @@ router.post('/login', (req: Request, res: Response) => {
   if (!user) {
     return res.status(401).json({
       success: false,
-      message: 'No registered user found with this email. Please register your account first.'
+      message: 'Invalid email or password.'
     });
   }
 
@@ -56,11 +88,10 @@ router.post('/login', (req: Request, res: Response) => {
     if (user.password.startsWith('$2a$') || user.password.startsWith('$2b$')) {
       passwordMatches = bcrypt.compareSync(inputPass, user.password);
     } else {
-      // Legacy unhashed password migration fallback
       passwordMatches = inputPass === user.password;
       if (passwordMatches) {
         const upgradedHash = bcrypt.hashSync(inputPass, 10);
-        db.updateUser(user.id, { password: upgradedHash });
+        await db.updateUser(user.id, { password: upgradedHash }).catch(() => {});
       }
     }
   }
@@ -68,7 +99,7 @@ router.post('/login', (req: Request, res: Response) => {
   if (!passwordMatches) {
     return res.status(401).json({
       success: false,
-      message: 'Incorrect password. Please enter the password you registered with or use Reset Password.'
+      message: 'Invalid email or password.'
     });
   }
 
@@ -93,40 +124,51 @@ router.post('/login', (req: Request, res: Response) => {
   });
 });
 
-// Reset password for registered account (requires registered phone verification)
-router.post('/reset-password', (req: Request, res: Response) => {
+// Reset password for registered account (uniform response prevents account enumeration)
+router.post('/reset-password', resetPasswordRateLimiter, async (req: Request, res: Response) => {
   const { email, phone, newPassword } = req.body;
   if (!email || !email.trim()) {
     return res.status(400).json({ success: false, message: 'Email address is required.' });
   }
+  if (!phone || !String(phone).trim()) {
+    return res.status(400).json({ success: false, message: 'Registered phone number verification is required.' });
+  }
   if (!newPassword || newPassword.trim().length < 4) {
     return res.status(400).json({ success: false, message: 'New password must be at least 4 characters long.' });
   }
+
+  const genericFailureMessage = 'Unable to verify account details. Please check your email and registered phone number.';
   const user = db.getUserByEmail(email.trim().toLowerCase());
-  if (!user) {
-    return res.status(404).json({ success: false, message: 'No registered user found with this email.' });
-  }
-
-  // Require matching phone digits to prevent unauthenticated account takeover by email alone
   const normalizeDigits = (s: string) => s.replace(/\D/g, '');
-  const expectedDigits = normalizeDigits(user.phone || '');
-  const providedDigits = normalizeDigits(phone || '');
+  const expectedDigits = normalizeDigits(user?.phone || '');
+  const providedDigits = normalizeDigits(String(phone));
 
-  if (!providedDigits || providedDigits.length < 4 || !expectedDigits.endsWith(providedDigits.slice(-4))) {
-    return res.status(403).json({
+  const phoneVerified =
+    Boolean(user) &&
+    providedDigits.length >= 4 &&
+    expectedDigits.length >= 4 &&
+    expectedDigits.endsWith(providedDigits.slice(-4));
+
+  if (!user || !phoneVerified) {
+    return res.status(400).json({
       success: false,
-      message: 'Registered phone number verification is required to reset password.'
+      message: genericFailureMessage
     });
   }
 
   const hashedPassword = bcrypt.hashSync(newPassword.trim(), 10);
-  db.updateUser(user.id, { password: hashedPassword });
+  try {
+    await db.updateUser(user.id, { password: hashedPassword });
+  } catch (err: any) {
+    const statusCode = err instanceof DatabasePersistenceError ? err.statusCode : 500;
+    return res.status(statusCode).json({ success: false, message: err?.message || 'Failed to update password.' });
+  }
 
   return res.json({ success: true, message: 'Password updated successfully! You can now log in.' });
 });
 
 // Register - Registers new user directly into the database with bcrypt & JWT
-router.post('/register', (req: Request, res: Response) => {
+router.post('/register', registerRateLimiter, async (req: Request, res: Response) => {
   const {
     name,
     email,
@@ -197,7 +239,15 @@ router.post('/register', (req: Request, res: Response) => {
     isBlocked: false
   };
 
-  db.createUser(newUser);
+  try {
+    await db.createUser(newUser);
+  } catch (err: any) {
+    const statusCode = err instanceof DatabasePersistenceError ? err.statusCode : 500;
+    return res.status(statusCode).json({
+      success: false,
+      message: err?.message || 'Failed to persist registered account.'
+    });
+  }
 
   if (selectedRole === 'customer' && vehicleMake && vehicleModel && vehicleRegNo) {
     db.addVehicle({
@@ -305,7 +355,7 @@ router.get('/me', authenticateToken, (req: AuthenticatedRequest, res: Response) 
 });
 
 // Update profile (strictly self or admin)
-router.put('/profile', authenticateToken, (req: AuthenticatedRequest, res: Response) => {
+router.put('/profile', authenticateToken, async (req: AuthenticatedRequest, res: Response) => {
   const caller = req.user!;
   const requestedId = req.body.id as string | undefined;
   const targetId = requestedId && caller.role === 'admin' ? requestedId : caller.id;
@@ -321,7 +371,14 @@ router.put('/profile', authenticateToken, (req: AuthenticatedRequest, res: Respo
   if (address) updates.address = address;
   if (avatar) updates.avatar = avatar;
 
-  const updatedUser = db.updateUser(targetId, updates);
+  let updatedUser: User | undefined;
+  try {
+    updatedUser = await db.updateUser(targetId, updates);
+  } catch (err: any) {
+    const statusCode = err instanceof DatabasePersistenceError ? err.statusCode : 500;
+    return res.status(statusCode).json({ success: false, message: err?.message || 'Failed to update profile.' });
+  }
+
   if (!updatedUser) {
     return res.status(404).json({ success: false, message: 'User not found' });
   }

@@ -15,7 +15,8 @@ import {
   ShieldCheck,
   FileText,
   Copy,
-  Check
+  Check,
+  AlertCircle
 } from 'lucide-react';
 
 interface PaymentModalProps {
@@ -36,10 +37,11 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
   const [invoice, setInvoice] = useState<Invoice | null>(null);
   const [loading, setLoading] = useState(true);
   const [selectedMethod, setSelectedMethod] = useState<'upi' | 'card' | 'wallet' | 'cash'>('upi');
-  const [upiId, setUpiId] = useState('rohan@okaxis');
+  const [upiId, setUpiId] = useState('');
   const [cardInfo, setCardInfo] = useState({ number: '4111 •••• •••• 8821', exp: '08/28', cvv: '•••' });
   const [isProcessing, setIsProcessing] = useState(false);
   const [paymentSuccess, setPaymentSuccess] = useState(false);
+  const [paymentError, setPaymentError] = useState<string | null>(null);
 
   useEffect(() => {
     if (isOpen) {
@@ -55,6 +57,9 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
   useEffect(() => {
     if (bookingId && isOpen) {
       setLoading(true);
+      setPaymentSuccess(false);
+      setPaymentError(null);
+      setInvoice(null);
       api.getBooking(bookingId)
         .then(res => {
           setBooking(res.booking);
@@ -63,23 +68,31 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
             setPaymentSuccess(true);
           }
         })
+        .catch((err: any) => {
+          setPaymentError(err?.message || 'Unable to load booking billing details.');
+        })
         .finally(() => setLoading(false));
     }
   }, [bookingId, isOpen]);
 
   if (!isOpen) return null;
 
+  const subtotalAmount = Math.max(0, Math.round(booking?.pricing?.total || 0));
+  const gstAmount = Math.round(subtotalAmount * 0.18);
+  const payableTotal = subtotalAmount + gstAmount;
+
   const handlePay = async () => {
     if (!booking || !user) return;
     setIsProcessing(true);
+    setPaymentError(null);
 
     try {
       const res = await api.processPayment({
         bookingId: booking.id,
         customerId: user.id,
-        amount: booking.pricing.total,
+        amount: payableTotal,
         method: selectedMethod,
-        upiId: selectedMethod === 'upi' ? upiId : undefined,
+        upiId: selectedMethod === 'upi' && upiId.trim() ? upiId.trim() : undefined,
         cardLast4: selectedMethod === 'card' ? '8821' : undefined
       });
 
@@ -96,8 +109,8 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
       if (onPaymentSuccess) {
         onPaymentSuccess();
       }
-    } catch (err) {
-      console.error(err);
+    } catch (err: any) {
+      setPaymentError(err?.message || 'Payment processing failed. Please try again.');
     } finally {
       setIsProcessing(false);
     }
@@ -243,10 +256,10 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
               <div className="p-4 rounded-2xl bg-[#080D1C] border border-[#1E2C48] space-y-3">
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-bold uppercase text-[#FFB51B] tracking-wider font-heading">
-                    Total Amount Due
+                    Total Amount Due (incl. 18% GST)
                   </span>
                   <span className="text-2xl font-black text-[#F1F5F9] font-mono">
-                    ₹{booking?.pricing.total}
+                    ₹{payableTotal}
                   </span>
                 </div>
 
@@ -275,8 +288,23 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
                       <span className="font-mono">₹{booking.pricing.additionalCharges}</span>
                     </div>
                   ) : null}
+                  <div className="flex justify-between pt-1.5 border-t border-[#1E2C48]/70 text-slate-300">
+                    <span>Subtotal:</span>
+                    <span className="font-mono">₹{subtotalAmount}</span>
+                  </div>
+                  <div className="flex justify-between text-slate-300">
+                    <span>GST (18% Statutory Rate):</span>
+                    <span className="font-mono">₹{gstAmount}</span>
+                  </div>
                 </div>
               </div>
+
+              {paymentError && (
+                <div className="p-3 rounded-xl bg-red-950/70 border border-red-500/50 text-red-200 text-xs flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />
+                  <span>{paymentError}</span>
+                </div>
+              )}
 
               {/* Payment Methods */}
               <div className="space-y-3">
@@ -387,7 +415,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
                 <div className="p-4 rounded-2xl bg-[#080D1C] border border-[#1E2C48] text-xs text-[#94A3B8] space-y-1">
                   <p className="font-semibold text-[#F1F5F9]">Cash Settlement to Mechanic</p>
                   <p className="text-[#94A3B8]">
-                    Hand ₹{booking?.pricing.total} cash directly to the mechanic after on-site testing. Mechanic will mark payment received on their device.
+                    Hand ₹{payableTotal} cash directly to the mechanic after on-site testing. Mechanic will mark payment received on their device.
                   </p>
                 </div>
               )}
@@ -406,7 +434,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
                 ) : (
                   <>
                     <ShieldCheck className="w-5 h-5 text-[#080D1C]" />
-                    <span>Complete Payment of ₹{booking?.pricing.total}</span>
+                    <span>Complete Payment of ₹{payableTotal}</span>
                   </>
                 )}
               </button>
