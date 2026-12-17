@@ -21,6 +21,9 @@ import notificationRoutes from './routes/notifications';
 import complaintRoutes from './routes/complaints';
 
 dotenv.config();
+if (fs.existsSync('/etc/secrets/.env')) {
+  dotenv.config({ path: '/etc/secrets/.env' });
+}
 
 // Fail fast in production if JWT_SECRET is missing or weak
 try {

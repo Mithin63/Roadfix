@@ -19,9 +19,19 @@ export function assertJwtSecretConfigured(): string {
   const isProd = process.env.NODE_ENV === 'production';
 
   if (isProd) {
-    if (!envSecret || envSecret.length < 16 || KNOWN_WEAK_SECRETS.has(envSecret)) {
+    if (!envSecret) {
       throw new Error(
-        'FATAL: JWT_SECRET environment variable must be set to a strong random secret (min 16 characters) in production.'
+        'FATAL: JWT_SECRET environment variable is missing in production. Add JWT_SECRET (min 16 characters) in Render Dashboard -> Environment and redeploy.'
+      );
+    }
+    if (KNOWN_WEAK_SECRETS.has(envSecret)) {
+      throw new Error(
+        'FATAL: JWT_SECRET is still set to a blocked default/placeholder value. Replace JWT_SECRET in Render Dashboard -> Environment with a unique random secret (min 16 characters).'
+      );
+    }
+    if (envSecret.length < 16) {
+      throw new Error(
+        `FATAL: JWT_SECRET is too short (${envSecret.length} chars). Set JWT_SECRET in Render Dashboard -> Environment to at least 16 characters.`
       );
     }
     return envSecret;
