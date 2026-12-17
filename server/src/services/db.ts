@@ -141,7 +141,7 @@ export function calculateDistanceKm(lat1: number, lon1: number, lat2: number, lo
     Math.cos(lat1 * (Math.PI / 180)) * Math.cos(lat2 * (Math.PI / 180)) *
     Math.sin(dLon / 2) * Math.sin(dLon / 2);
   const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-  return Math.round(R * c * 10) / 10;
+  return Math.round(R * c * 100) / 100;
 }
 
 class DatabaseStore {
@@ -276,6 +276,12 @@ class DatabaseStore {
       for (const localUser of this.users.values()) {
         if (!mongoUserIds.has(localUser.id)) {
           await UserModel.findOneAndUpdate({ id: localUser.id }, localUser, { upsert: true }).catch(() => {});
+        }
+      }
+      const mongoMechIds = new Set((mongoMechanics || []).map((m: any) => m.userId));
+      for (const localMech of this.mechanics.values()) {
+        if (!mongoMechIds.has(localMech.userId)) {
+          await MechanicProfileModel.findOneAndUpdate({ userId: localMech.userId }, localMech, { upsert: true }).catch(() => {});
         }
       }
       const mongoBookingIds = new Set((mongoBookings || []).map((b: any) => b.id));
@@ -547,7 +553,7 @@ class DatabaseStore {
     return res;
   }
 
-  updateMechanicProfile(userId: string, updates: Partial<MechanicProfile>): MechanicProfile | undefined {
+  async updateMechanicProfile(userId: string, updates: Partial<MechanicProfile>): Promise<MechanicProfile | undefined> {
     const existing = this.mechanics.get(userId);
     if (!existing && !updates.workshopName) return undefined;
     const base: MechanicProfile = existing || {
@@ -565,24 +571,24 @@ class DatabaseStore {
       skills: [],
       supportedVehicleTypes: ['car', 'bike', 'scooter'],
       equipment: [],
-      isOnline: true,
+      isOnline: false,
       serviceRadiusKm: 15,
       hourlyRate: 300,
       baseServiceFee: 150,
-      currentLat: 19.0760,
-      currentLng: 72.8777,
+      gpsStatus: 'disconnected',
       totalRepairs: 0,
       todayEarnings: 0,
       totalEarnings: 0,
-      address: 'India'
+      address: 'Location pending verification'
     };
     const updated = { ...base, ...updates, userId };
-    this.mechanics.set(userId, updated);
-    this.saveToFile();
 
-    this.persistToMongo('updateMechanicProfile', () =>
+    await this.persistToMongoStrict('updateMechanicProfile', () =>
       MechanicProfileModel.findOneAndUpdate({ userId }, updated, { upsert: true, returnDocument: 'after' })
     );
+
+    this.mechanics.set(userId, updated);
+    this.saveToFile();
     return updated;
   }
 

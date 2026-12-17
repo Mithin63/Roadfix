@@ -189,7 +189,10 @@ router.post('/register', registerRateLimiter, async (req: Request, res: Response
     vehicleFuelType,
     color,
     skills,
-    workshopName
+    workshopName,
+    supportedVehicleTypes,
+    equipment,
+    serviceRadiusKm
   } = req.body;
 
   if (!name || !name.trim()) {
@@ -296,42 +299,54 @@ router.post('/register', registerRateLimiter, async (req: Request, res: Response
   }
 
   if (selectedRole === 'mechanic') {
-    db.updateMechanicProfile(id, {
-      userId: id,
-      workshopName: workshopName?.trim() || `${name.trim()}'s Roadfix Mobile Care`,
-      experienceYears: 4,
-      rating: 5.0,
-      reviewCount: 0,
-      isVerified: false,
-      verificationDocs: {
-        idProof: 'Pending-Upload',
-        drivingLicense: 'Pending-Upload',
-        status: 'pending'
-      },
-      skills: Array.isArray(skills) && skills.length > 0
-        ? skills
-        : ['Battery Jumpstart', 'Tyre Puncture & Replacement', 'Brake Repair', 'Emergency Fuel Delivery'],
-      supportedVehicleTypes: ['car', 'bike', 'scooter'],
-      equipment: ['Hydraulic Jack', 'Tyre Inflator', 'Heavy Spanner Set', 'Jumper Cables', 'OBD-II Scanner'],
-      isOnline: resolvedLat !== undefined && resolvedLng !== undefined,
-      serviceRadiusKm: 15,
-      hourlyRate: 350,
-      baseServiceFee: 150,
-      ...(resolvedLat !== undefined && resolvedLng !== undefined
-        ? {
-            currentLat: resolvedLat,
-            currentLng: resolvedLng,
-            lastLocationUpdatedAt: new Date().toISOString(),
-            gpsStatus: 'live' as const
-          }
-        : {
-            gpsStatus: 'disconnected' as const
-          }),
-      totalRepairs: 0,
-      todayEarnings: 0,
-      totalEarnings: 0,
-      address: newUser.address || 'Location pending verification'
-    });
+    try {
+      await db.updateMechanicProfile(id, {
+        userId: id,
+        workshopName: workshopName?.trim() || `${name.trim()}'s Roadfix Mobile Care`,
+        experienceYears: 4,
+        rating: 5.0,
+        reviewCount: 0,
+        isVerified: false,
+        verificationDocs: {
+          idProof: 'Pending-Upload',
+          drivingLicense: 'Pending-Upload',
+          status: 'pending'
+        },
+        skills: Array.isArray(skills) && skills.length > 0
+          ? skills
+          : ['Battery Jumpstart', 'Tyre Puncture & Replacement', 'Brake Repair', 'Emergency Fuel Delivery', 'Engine Diagnostics'],
+        supportedVehicleTypes: Array.isArray(supportedVehicleTypes) && supportedVehicleTypes.length > 0
+          ? supportedVehicleTypes
+          : ['car', 'suv', 'bike', 'scooter', 'auto'],
+        equipment: Array.isArray(equipment) && equipment.length > 0
+          ? equipment
+          : ['Hydraulic Jack', 'Air Compressor', 'Tyre Inflator', 'Tubeless Puncture Kit', 'Heavy Spanner Set', 'Jumper Cables', 'Portable Jump Starter Pack', 'OBD2 Scanner'],
+        isOnline: resolvedLat !== undefined && resolvedLng !== undefined,
+        serviceRadiusKm: Number(serviceRadiusKm) > 0 ? Number(serviceRadiusKm) : 15,
+        hourlyRate: 350,
+        baseServiceFee: 150,
+        ...(resolvedLat !== undefined && resolvedLng !== undefined
+          ? {
+              currentLat: resolvedLat,
+              currentLng: resolvedLng,
+              lastLocationUpdatedAt: new Date().toISOString(),
+              gpsStatus: 'live' as const
+            }
+          : {
+              gpsStatus: 'disconnected' as const
+            }),
+        totalRepairs: 0,
+        todayEarnings: 0,
+        totalEarnings: 0,
+        address: newUser.address || 'Location pending verification'
+      });
+    } catch (err: any) {
+      const statusCode = err instanceof DatabasePersistenceError ? err.statusCode : 500;
+      return res.status(statusCode).json({
+        success: false,
+        message: err?.message || 'Failed to persist mechanic profile.'
+      });
+    }
   }
 
   const profile = selectedRole === 'mechanic' ? db.getMechanicProfile(id) : undefined;
@@ -427,7 +442,12 @@ router.put('/profile', authenticateToken, async (req: AuthenticatedRequest, res:
     if (workshopName) profileUpdates.workshopName = workshopName;
     if (hourlyRate) profileUpdates.hourlyRate = Number(hourlyRate);
     if (baseServiceFee) profileUpdates.baseServiceFee = Number(baseServiceFee);
-    profile = db.updateMechanicProfile(targetId, profileUpdates);
+    try {
+      profile = await db.updateMechanicProfile(targetId, profileUpdates);
+    } catch (err: any) {
+      const statusCode = err instanceof DatabasePersistenceError ? err.statusCode : 500;
+      return res.status(statusCode).json({ success: false, message: err?.message || 'Failed to persist mechanic profile.' });
+    }
   }
 
   res.json({

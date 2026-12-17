@@ -121,7 +121,7 @@ router.patch('/users/:id/block', async (req: Request, res: Response) => {
 });
 
 // Verify or reject mechanic
-router.patch('/mechanics/:id/verify', (req: Request, res: Response) => {
+router.patch('/mechanics/:id/verify', async (req: Request, res: Response) => {
   const { id } = req.params;
   const { isVerified, status } = req.body;
 
@@ -130,27 +130,32 @@ router.patch('/mechanics/:id/verify', (req: Request, res: Response) => {
     return res.status(404).json({ success: false, message: 'Mechanic profile not found' });
   }
 
-  const updated = db.updateMechanicProfile(id, {
-    isVerified: Boolean(isVerified),
-    verificationDocs: {
-      ...profile.verificationDocs,
-      status: status || (isVerified ? 'verified' : 'rejected')
-    }
-  });
+  try {
+    const updated = await db.updateMechanicProfile(id, {
+      isVerified: Boolean(isVerified),
+      verificationDocs: {
+        ...profile.verificationDocs,
+        status: status || (isVerified ? 'verified' : 'rejected')
+      }
+    });
 
-  db.addNotification({
-    id: `notif-${Date.now()}-verify`,
-    userId: id,
-    title: isVerified ? 'Account Verified! ✅' : 'Verification Update ⚠️',
-    message: isVerified
-      ? 'Congratulations! Your mechanic profile and credentials have been verified by administration. You now carry the Verified Mechanic badge.'
-      : 'Your verification submission was rejected or needs additional document uploads.',
-    type: isVerified ? 'success' : 'warning',
-    read: false,
-    createdAt: new Date().toISOString()
-  });
+    db.addNotification({
+      id: `notif-${Date.now()}-verify`,
+      userId: id,
+      title: isVerified ? 'Account Verified! ✅' : 'Verification Update ⚠️',
+      message: isVerified
+        ? 'Congratulations! Your mechanic profile and credentials have been verified by administration. You now carry the Verified Mechanic badge.'
+        : 'Your verification submission was rejected or needs additional document uploads.',
+      type: isVerified ? 'success' : 'warning',
+      read: false,
+      createdAt: new Date().toISOString()
+    });
 
-  res.json({ success: true, profile: updated });
+    res.json({ success: true, profile: updated });
+  } catch (err: any) {
+    const statusCode = err instanceof DatabasePersistenceError ? err.statusCode : 503;
+    res.status(statusCode).json({ success: false, message: err?.message || 'Failed to persist mechanic verification.' });
+  }
 });
 
 // Complaints management

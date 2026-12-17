@@ -121,9 +121,10 @@ export const api = {
     }),
 
   // Mechanics
-  getMechanics: (params?: { isOnline?: boolean; vehicleType?: string; customerLat?: number; customerLng?: number }) => {
+  getMechanics: (params?: { isOnline?: boolean; isVerified?: boolean; vehicleType?: string; customerLat?: number; customerLng?: number }) => {
     const q = new URLSearchParams();
     if (params?.isOnline) q.append('isOnline', 'true');
+    if (params?.isVerified) q.append('isVerified', 'true');
     if (params?.vehicleType) q.append('vehicleType', params.vehicleType);
     if (params?.customerLat !== undefined && params?.customerLng !== undefined) {
       q.append('customerLat', String(params.customerLat));
@@ -147,14 +148,26 @@ export const api = {
       fallbackApplied?: boolean;
       fallbackReason?: string;
       suggestions?: string[];
-      counts?: { totalMechanics: number; onlineMechanics: number; busyMechanics: number; suitableMechanics: number };
+      counts?: {
+        totalMechanics: number;
+        onlineMechanics: number;
+        verifiedOnlineMechanics?: number;
+        offlineMechanics?: number;
+        unverifiedMechanics?: number;
+        busyMechanics: number;
+        missingGpsMechanics?: number;
+        outsideRadiusMechanics?: number;
+        incompatibleMechanics?: number;
+        suitableMechanics: number;
+        nearestCandidateKm?: number | null;
+      };
     }>('/mechanics/match', {
       method: 'POST',
       body: JSON.stringify(payload)
     }),
   updateMechanicStatus: (
     id: string,
-    isOnline: boolean,
+    isOnline?: boolean,
     currentLat?: number,
     currentLng?: number,
     accuracy?: number,
@@ -162,7 +175,13 @@ export const api = {
   ) =>
     fetchJson<{ success: boolean; profile: any }>(`/mechanics/${id}/status`, {
       method: 'PUT',
-      body: JSON.stringify({ isOnline, currentLat, currentLng, accuracy, gpsDisconnected })
+      body: JSON.stringify({
+        ...(typeof isOnline === 'boolean' ? { isOnline } : {}),
+        currentLat,
+        currentLng,
+        accuracy,
+        gpsDisconnected
+      })
     }),
   updateMechanicProfile: (id: string, updates: any) =>
     fetchJson<{ success: boolean; profile: any }>(`/mechanics/${id}/profile`, {

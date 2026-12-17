@@ -148,6 +148,7 @@ export const BreakdownModal: React.FC<BreakdownModalProps> = ({
   const [selectedMechanic, setSelectedMechanic] = useState<MechanicMatchResult | null>(null);
   const [matchFallbackReason, setMatchFallbackReason] = useState<string | null>(null);
   const [matchSuggestions, setMatchSuggestions] = useState<string[]>([]);
+  const [matchCounts, setMatchCounts] = useState<any | null>(null);
   const [matchingError, setMatchingError] = useState<string | null>(null);
 
   // Step 6: Confirmation
@@ -486,6 +487,7 @@ export const BreakdownModal: React.FC<BreakdownModalProps> = ({
       setMatchedMechanics(res.matches || []);
       setMatchFallbackReason(res.fallbackApplied ? (res.fallbackReason || 'Fallback matching applied') : null);
       setMatchSuggestions(res.suggestions || []);
+      setMatchCounts(res.counts || null);
       if (res.matches && res.matches.length > 0) {
         setSelectedMechanic(res.matches[0]);
       } else {
@@ -531,8 +533,8 @@ export const BreakdownModal: React.FC<BreakdownModalProps> = ({
       return;
     }
 
-    if (!resolvedMechanic) {
-      setBookingError('Please go back to Step 5 and select a mechanic.');
+    if (!resolvedMechanic || matchedMechanics.length === 0) {
+      setBookingError('No eligible mechanic is selected. Please go back to Step 5 and retry mechanic search.');
       return;
     }
 
@@ -1387,9 +1389,55 @@ export const BreakdownModal: React.FC<BreakdownModalProps> = ({
                       </button>
                     </div>
                   ) : matchedMechanics.length === 0 ? (
-                    <div className="p-8 text-center text-slate-400 text-xs space-y-2 bg-slate-950/60 rounded-2xl border border-slate-800">
-                      <p className="font-bold text-slate-200">No suitable mechanics are currently available.</p>
-                      <p>Please check your pinned location, retry shortly, or trigger Emergency SOS for immediate towing & highway patrol helplines.</p>
+                    <div className="p-6 text-center text-slate-400 text-xs space-y-3 bg-slate-950/60 rounded-2xl border border-slate-800">
+                      <p className="font-bold text-slate-200 text-sm">
+                        {matchFallbackReason || 'No eligible mechanics are currently available near your location.'}
+                      </p>
+                      {matchCounts && (
+                        <div className="flex flex-wrap items-center justify-center gap-2 text-[11px] text-slate-300 font-mono">
+                          <span className="px-2 py-0.5 rounded bg-slate-900 border border-slate-700">
+                            Total: {matchCounts.totalMechanics ?? 0}
+                          </span>
+                          <span className="px-2 py-0.5 rounded bg-slate-900 border border-slate-700">
+                            Online &amp; Verified: {matchCounts.verifiedOnlineMechanics ?? 0}
+                          </span>
+                          {(matchCounts.offlineMechanics ?? 0) > 0 && (
+                            <span className="px-2 py-0.5 rounded bg-slate-900 border border-slate-700">
+                              Offline: {matchCounts.offlineMechanics}
+                            </span>
+                          )}
+                          {(matchCounts.unverifiedMechanics ?? 0) > 0 && (
+                            <span className="px-2 py-0.5 rounded bg-amber-950/50 border border-amber-500/30 text-amber-300">
+                              Pending Verification: {matchCounts.unverifiedMechanics}
+                            </span>
+                          )}
+                          {(matchCounts.busyMechanics ?? 0) > 0 && (
+                            <span className="px-2 py-0.5 rounded bg-slate-900 border border-slate-700">
+                              Busy: {matchCounts.busyMechanics}
+                            </span>
+                          )}
+                          {(matchCounts.outsideRadiusMechanics ?? 0) > 0 && (
+                            <span className="px-2 py-0.5 rounded bg-slate-900 border border-slate-700">
+                              Outside Radius: {matchCounts.outsideRadiusMechanics}
+                            </span>
+                          )}
+                          {(matchCounts.incompatibleMechanics ?? 0) > 0 && (
+                            <span className="px-2 py-0.5 rounded bg-slate-900 border border-slate-700">
+                              Incompatible Vehicle/Tools: {matchCounts.incompatibleMechanics}
+                            </span>
+                          )}
+                        </div>
+                      )}
+                      <p>Please check your pinned location, adjust problem details, or retry searching.</p>
+                      <div className="pt-1 flex items-center justify-center gap-2">
+                        <button
+                          type="button"
+                          onClick={handleFindMechanics}
+                          className="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs"
+                        >
+                          Retry Mechanic Search
+                        </button>
+                      </div>
                     </div>
                   ) : (
                     matchedMechanics.map((mech) => {
@@ -1654,7 +1702,7 @@ export const BreakdownModal: React.FC<BreakdownModalProps> = ({
                   </button>
                   <button
                     type="button"
-                    disabled={isSubmittingBooking}
+                    disabled={isSubmittingBooking || !selectedMechanic || matchedMechanics.length === 0}
                     onClick={handleConfirmBooking}
                     className="btn-auto px-8 py-3 rounded-xl bg-gradient-to-r from-amber-500 to-amber-400 hover:from-amber-400 hover:to-amber-300 disabled:opacity-50 text-slate-950 font-black text-sm flex items-center gap-2 shadow-xl shadow-amber-500/25 cursor-pointer"
                   >

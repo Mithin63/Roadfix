@@ -1,5 +1,5 @@
 import { Router, Response } from 'express';
-import { db, ACTIVE_BOOKING_STATUSES } from '../services/db';
+import { db, ACTIVE_BOOKING_STATUSES, DatabasePersistenceError } from '../services/db';
 import { findMatchingMechanics } from '../services/matchingService';
 import { BreakdownProblem, MechanicProfile, User, VehicleCategory } from '../types';
 import {
@@ -85,11 +85,15 @@ function formatMechanicForCaller(
 // Get all mechanics (authenticated; hides phone, email & exact GPS coordinates from public/customer listings)
 router.get('/', authenticateToken, (req: AuthenticatedRequest, res: Response) => {
   const caller = req.user!;
-  const { isOnline, vehicleType, customerLat, customerLng } = req.query;
+  const { isOnline, isVerified, vehicleType, customerLat, customerLng } = req.query;
   let list = db.getAllMechanics();
 
   if (isOnline === 'true') {
     list = list.filter(m => m.profile.isOnline);
+  }
+
+  if (isVerified === 'true') {
+    list = list.filter(m => m.profile.isVerified);
   }
 
   if (vehicleType) {
@@ -104,10 +108,9 @@ router.get('/', authenticateToken, (req: AuthenticatedRequest, res: Response) =>
   const enriched = list.map(m => {
     const activeJob = db.getActiveBookingForMechanic(m.id);
     const gpsStatus = getGpsFreshnessStatus(m.profile.lastLocationUpdatedAt);
+    const hasValidCoordinates = validateCoordinates(m.profile.currentLat, m.profile.currentLng).valid;
     const est =
-      coordCheck.valid &&
-      Number.isFinite(m.profile.currentLat) &&
-      Number.isFinite(m.profile.currentLng)
+      coordCheck.valid && hasValidCoordinates
         ? estimateRoadDistanceAndEta(
             m.profile.currentLat!,
             m.profile.currentLng!,
@@ -121,6 +124,7 @@ router.get('/', authenticateToken, (req: AuthenticatedRequest, res: Response) =>
     return {
       ...safeMech,
       isBusy: Boolean(activeJob),
+      hasValidCoordinates,
       gpsStatus,
       ...(est
         ? {
@@ -132,6 +136,14 @@ router.get('/', authenticateToken, (req: AuthenticatedRequest, res: Response) =>
         : {})
     };
   });
+
+  if (coordCheck.valid) {
+    enriched.sort((a: any, b: any) => {
+      const distA = typeof a.distanceKm === 'number' ? a.distanceKm : Number.POSITIVE_INFINITY;
+      const distB = typeof b.distanceKm === 'number' ? b.distanceKm : Number.POSITIVE_INFINITY;
+      return distA - distB;
+    });
+  }
 
   res.json({ success: true, mechanics: enriched });
 });
@@ -245,7 +257,13 @@ router.put('/:id/status', authenticateToken, async (req: AuthenticatedRequest, r
     }
   }
 
-  const updatedProfile = db.updateMechanicProfile(id, updates);
+  let updatedProfile;
+  try {
+    updatedProfile = await db.updateMechanicProfile(id, updates);
+  } catch (err: any) {
+    const statusCode = err instanceof DatabasePersistenceError ? err.statusCode : 503;
+    return res.status(statusCode).json({ success: false, message: err?.message || 'Failed to persist mechanic status.' });
+  }
   if (!updatedProfile) {
     return res.status(404).json({ success: false, message: 'Mechanic profile not found' });
   }
@@ -288,7 +306,7 @@ router.put('/:id/status', authenticateToken, async (req: AuthenticatedRequest, r
 });
 
 // Update equipment and skills
-router.put('/:id/profile', authenticateToken, (req: AuthenticatedRequest, res: Response) => {
+router.put('/:id/profile', authenticateToken, async (req: AuthenticatedRequest, res: Response) => {
   const { id } = req.params;
   const caller = req.user!;
   if (caller.id !== id && caller.role !== 'admin') {
@@ -309,11 +327,16 @@ router.put('/:id/profile', authenticateToken, (req: AuthenticatedRequest, res: R
   if (hourlyRate) updates.hourlyRate = Number(hourlyRate);
   if (baseServiceFee) updates.baseServiceFee = Number(baseServiceFee);
 
-  const updated = db.updateMechanicProfile(id, updates);
-  if (!updated) {
-    return res.status(404).json({ success: false, message: 'Mechanic profile not found' });
+  try {
+    const updated = await db.updateMechanicProfile(id, updates);
+    if (!updated) {
+      return res.status(404).json({ success: false, message: 'Mechanic profile not found' });
+    }
+    res.json({ success: true, profile: updated });
+  } catch (err: any) {
+    const statusCode = err instanceof DatabasePersistenceError ? err.statusCode : 503;
+    return res.status(statusCode).json({ success: false, message: err?.message || 'Failed to persist mechanic profile.' });
   }
-  res.json({ success: true, profile: updated });
 });
 
 export default router;

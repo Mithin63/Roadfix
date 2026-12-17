@@ -368,7 +368,7 @@ async function runTests() {
 
     // Simulate all mechanics offline -> No mechanic available fallback
     for (const m of db.getAllMechanics()) {
-      db.updateMechanicProfile(m.id, { isOnline: false });
+      await db.updateMechanicProfile(m.id, { isOnline: false });
     }
     const noMechRes = await fetch(`${baseUrl}/api/mechanics/match`, {
       method: 'POST',
@@ -397,7 +397,7 @@ async function runTests() {
 
     // Restore online states
     for (const [mId, wasOnline] of originalOnlineMap.entries()) {
-      db.updateMechanicProfile(mId, { isOnline: wasOnline });
+      await db.updateMechanicProfile(mId, { isOnline: wasOnline });
     }
 
     // 8. Booking Creation, Duplicate Guard, Busy Mechanic & Conflicting Assignment
@@ -1023,6 +1023,298 @@ async function runTests() {
     assert(Boolean(persistedBooking) && persistedBooking?.status === 'payment_completed' && persistedBooking?.timeline.length >= 6, 'Booking & full timeline survive simulated server restart');
     assert(Boolean(persistedComplaint) && persistedComplaint?.status === 'resolved', 'Complaint & admin resolution survive simulated server restart');
 
+    // 16. Production Audit: Mechanic Registration, Verification, Online/Offline Persistence & Full Matching Matrix (Nashik zone)
+    console.log('\n▶ [TEST 16] Auditing Mechanic Availability, Verification, Radius, Equipment, Busy & Closest Ranking...');
+    const zoneCustLat = 19.9975;
+    const zoneCustLng = 73.7898; // Nashik (~135 km from Mumbai demo mechanics)
+
+    const registerAuditMechanic = async (suffix: string, opts: {
+      lat?: number;
+      lng?: number;
+      verify?: boolean;
+      online?: boolean;
+      equipment?: string[];
+      skills?: string[];
+      serviceRadiusKm?: number;
+      supportedVehicleTypes?: string[];
+    }) => {
+      const mRes = await fetch(`${baseUrl}/api/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: `Audit Mech ${suffix}`,
+          email: `audit_${suffix}_${ts}@example.com`,
+          phone: `+91 98000 ${String(Math.floor(10000 + Math.random() * 89999))}`,
+          password: 'MechPassword@123',
+          role: 'mechanic',
+          workshopName: `Audit Garage ${suffix}`,
+          ...(opts.lat !== undefined && opts.lng !== undefined ? { lat: opts.lat, lng: opts.lng, address: 'Nashik, Maharashtra' } : {}),
+          ...(opts.skills ? { skills: opts.skills } : {}),
+          ...(opts.equipment ? { equipment: opts.equipment } : {}),
+          ...(opts.supportedVehicleTypes ? { supportedVehicleTypes: opts.supportedVehicleTypes } : {}),
+          ...(opts.serviceRadiusKm ? { serviceRadiusKm: opts.serviceRadiusKm } : {})
+        })
+      });
+      const mData: any = await mRes.json();
+      const mId = mData.user?.id as string;
+      const mTok = mData.token as string;
+      if (opts.verify) {
+        await fetch(`${baseUrl}/api/admin/mechanics/${mId}/verify`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
+          body: JSON.stringify({ isVerified: true })
+        });
+      }
+      if (opts.online === false) {
+        await fetch(`${baseUrl}/api/mechanics/${mId}/status`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${mTok}` },
+          body: JSON.stringify({ isOnline: false })
+        });
+      }
+      return { id: mId, token: mTok, regData: mData };
+    };
+
+    // Unverified online mechanic nearby (0.1 km away) -> must be excluded until verified
+    const unverifiedMech = await registerAuditMechanic('unverified', {
+      lat: 19.9980,
+      lng: 73.7900,
+      verify: false
+    });
+    assert(
+      unverifiedMech.regData.user.profile?.currentLat === 19.9980 &&
+        unverifiedMech.regData.user.profile?.currentLng === 73.7900 &&
+        unverifiedMech.regData.user.profile?.isVerified === false,
+      'Mechanic registration saves exact GPS coordinates and starts unverified'
+    );
+
+    // Offline verified mechanic nearby (0.2 km away) -> excluded & persists offline across GPS ping
+    const offlineMech = await registerAuditMechanic('offline', {
+      lat: 19.9990,
+      lng: 73.7905,
+      verify: true,
+      online: false
+    });
+    // Background GPS ping WITHOUT isOnline must NOT flip offline mechanic back online
+    await fetch(`${baseUrl}/api/mechanics/${offlineMech.id}/status`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${offlineMech.token}` },
+      body: JSON.stringify({ lat: 19.9991, lng: 73.7906, accuracy: 15 })
+    });
+    assert(db.getMechanicProfile(offlineMech.id)?.isOnline === false, 'Background GPS sync preserves offline status');
+
+    // Online verified mechanic outside service radius (25 km away, 10 km radius)
+    const outsideRadiusMech = await registerAuditMechanic('far', {
+      lat: 20.2200,
+      lng: 73.7900,
+      verify: true,
+      serviceRadiusKm: 10
+    });
+
+    // Verified mechanic without GPS coordinates
+    const noGpsMech = await registerAuditMechanic('nogps', { verify: true });
+    assert(db.getMechanicProfile(noGpsMech.id)?.isOnline === false, 'Mechanic without GPS coordinates stays offline');
+    // Force online without GPS coordinates to test matcher guard
+    await fetch(`${baseUrl}/api/mechanics/${noGpsMech.id}/status`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${noGpsMech.token}` },
+      body: JSON.stringify({ isOnline: true })
+    });
+
+    // Verified online mechanic nearby (0.3 km away) with incompatible equipment & skills for battery_dead
+    const incompEquipMech = await registerAuditMechanic('incomp', {
+      lat: 19.9995,
+      lng: 73.7910,
+      verify: true,
+      skills: ['Dent Repair', 'Windshield Wiper'],
+      equipment: ['Dent Puller', 'Paint Touchup Pen']
+    });
+
+    // Verified online mechanic nearby (0.4 km away) who will become BUSY
+    const busyMech = await registerAuditMechanic('busy', {
+      lat: 20.0005,
+      lng: 73.7910,
+      verify: true
+    });
+    const busyZoneCustRes = await fetch(`${baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Nashik Zone Customer',
+        email: `nashik_cust_${ts}@example.com`,
+        phone: '+91 98000 55555',
+        password: 'Password@123',
+        role: 'customer',
+        lat: zoneCustLat,
+        lng: zoneCustLng
+      })
+    });
+    const busyZoneCustData: any = await busyZoneCustRes.json();
+    const zoneCustToken = busyZoneCustData.token as string;
+    const busyOrderRes = await fetch(`${baseUrl}/api/bookings`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${zoneCustToken}` },
+      body: JSON.stringify({
+        mechanicId: busyMech.id,
+        serviceType: 'battery_dead',
+        customerLat: zoneCustLat,
+        customerLng: zoneCustLng,
+        customerAddress: 'CBS Circle, Nashik'
+      })
+    });
+    const busyOrderData: any = await busyOrderRes.json();
+    assert(busyOrderRes.status === 201, 'Seed active booking on busy test mechanic succeeded');
+    await fetch(`${baseUrl}/api/bookings/${busyOrderData.booking.id}/status`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${busyMech.token}` },
+      body: JSON.stringify({ status: 'accepted' })
+    });
+
+    // Match before ANY eligible nearby mechanic exists -> must return 0 matches + clear diagnostics (not busy/offline/unverified/far/incomp/noGps)
+    const zeroEligRes = await fetch(`${baseUrl}/api/mechanics/match`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cust2Token}` },
+      body: JSON.stringify({
+        customerLat: zoneCustLat,
+        customerLng: zoneCustLng,
+        vehicleType: 'car',
+        problemType: 'battery_dead',
+        requiredEquipment: ['Heavy Duty Jumper Cables', 'Portable Jump Starter Pack']
+      })
+    });
+    const zeroEligData: any = await zeroEligRes.json();
+    assert(
+      zeroEligRes.status === 200 &&
+        zeroEligData.matches.length === 0 &&
+        zeroEligData.counts.unverifiedMechanics >= 1 &&
+        zeroEligData.counts.offlineMechanics >= 1 &&
+        zeroEligData.counts.busyMechanics >= 1 &&
+        zeroEligData.counts.missingGpsMechanics >= 1 &&
+        zeroEligData.counts.incompatibleMechanics >= 1 &&
+        zeroEligData.counts.outsideRadiusMechanics >= 1,
+      'Matcher excludes unverified, offline, busy, no-GPS, incompatible & out-of-radius mechanics with accurate counts'
+    );
+
+    // Cancel Test 14's activePrivBookingId so cust2Token has no duplicate active booking
+    await fetch(`${baseUrl}/api/bookings/${activePrivBookingId}/status`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cust2Token}` },
+      body: JSON.stringify({ status: 'cancelled' })
+    });
+
+    // Booking confirmation when no eligible mechanic exists (explicit unverified/offline/busy/incomp/no-GPS/far) must fail with exact error codes
+    const unverifiedBookRes = await fetch(`${baseUrl}/api/bookings`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cust2Token}` },
+      body: JSON.stringify({
+        mechanicId: unverifiedMech.id,
+        serviceType: 'battery_dead',
+        customerLat: zoneCustLat,
+        customerLng: zoneCustLng,
+        customerAddress: 'CBS Circle, Nashik'
+      })
+    });
+    const unverifiedBookData: any = await unverifiedBookRes.json();
+    assert(
+      unverifiedBookRes.status === 403 && unverifiedBookData.code === 'MECHANIC_NOT_VERIFIED',
+      'Booking an unverified mechanic rejected with 403 MECHANIC_NOT_VERIFIED'
+    );
+
+    const offlineBookRes = await fetch(`${baseUrl}/api/bookings`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cust2Token}` },
+      body: JSON.stringify({
+        mechanicId: offlineMech.id,
+        serviceType: 'battery_dead',
+        customerLat: zoneCustLat,
+        customerLng: zoneCustLng,
+        customerAddress: 'CBS Circle, Nashik'
+      })
+    });
+    const offlineBookData: any = await offlineBookRes.json();
+    assert(
+      offlineBookRes.status === 409 && offlineBookData.code === 'MECHANIC_OFFLINE',
+      'Booking an offline mechanic rejected with 409 MECHANIC_OFFLINE'
+    );
+
+    const busyBookZoneRes = await fetch(`${baseUrl}/api/bookings`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cust2Token}` },
+      body: JSON.stringify({
+        mechanicId: busyMech.id,
+        serviceType: 'battery_dead',
+        customerLat: zoneCustLat,
+        customerLng: zoneCustLng,
+        customerAddress: 'CBS Circle, Nashik'
+      })
+    });
+    const busyBookZoneData: any = await busyBookZoneRes.json();
+    assert(
+      busyBookZoneRes.status === 409 && busyBookZoneData.code === 'MECHANIC_BUSY',
+      'Booking a busy mechanic rejected with 409 MECHANIC_BUSY'
+    );
+
+    const incompBookRes = await fetch(`${baseUrl}/api/bookings`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cust2Token}` },
+      body: JSON.stringify({
+        mechanicId: incompEquipMech.id,
+        serviceType: 'battery_dead',
+        customerLat: zoneCustLat,
+        customerLng: zoneCustLng,
+        customerAddress: 'CBS Circle, Nashik'
+      })
+    });
+    const incompBookData: any = await incompBookRes.json();
+    assert(
+      incompBookRes.status === 400 && incompBookData.code === 'INCOMPATIBLE_MECHANIC',
+      'Booking mechanic with incompatible equipment/skills rejected with 400 INCOMPATIBLE_MECHANIC'
+    );
+
+    // Add TWO verified online eligible mechanics (one ~3.0 km away with huge radius 50km, one ~0.6 km away with 15km radius)
+    const fartherEligibleMech = await registerAuditMechanic('elig_farther', {
+      lat: 20.0240,
+      lng: 73.7900,
+      verify: true,
+      serviceRadiusKm: 50
+    });
+    const closestEligibleMech = await registerAuditMechanic('elig_closest', {
+      lat: 20.0020,
+      lng: 73.7910,
+      verify: true,
+      serviceRadiusKm: 15
+    });
+
+    const multiMatchRes = await fetch(`${baseUrl}/api/mechanics/match`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cust2Token}` },
+      body: JSON.stringify({
+        customerLat: zoneCustLat,
+        customerLng: zoneCustLng,
+        vehicleType: 'car',
+        problemType: 'battery_dead',
+        requiredEquipment: ['Heavy Duty Jumper Cables', 'Portable Jump Starter Pack']
+      })
+    });
+    const multiMatchData: any = await multiMatchRes.json();
+    assert(
+      multiMatchRes.status === 200 &&
+        multiMatchData.matches.length === 2 &&
+        multiMatchData.matches[0].mechanicId === closestEligibleMech.id &&
+        multiMatchData.matches[1].mechanicId === fartherEligibleMech.id,
+      'Multiple eligible mechanics ranked properly with closest eligible mechanic selected #1'
+    );
+
+    // Clean up temporary audit bookings & online statuses so dev DB stays tidy
+    await fetch(`${baseUrl}/api/bookings/${busyOrderData.booking.id}/status`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${busyMech.token}` },
+      body: JSON.stringify({ status: 'cancelled' })
+    });
+    for (const m of [unverifiedMech, offlineMech, outsideRadiusMech, noGpsMech, incompEquipMech, busyMech, fartherEligibleMech, closestEligibleMech]) {
+      await db.updateMechanicProfile(m.id, { isOnline: false });
+    }
+
     console.log('\n====================================================');
     console.log(`📊 TEST RESULTS: ${passed} PASSED, ${failed} FAILED`);
     console.log('====================================================');
@@ -1032,7 +1324,7 @@ async function runTests() {
   } finally {
     // Restore mechanic online statuses
     for (const [mId, wasOnline] of originalOnlineMap.entries()) {
-      db.updateMechanicProfile(mId, { isOnline: wasOnline });
+      await db.updateMechanicProfile(mId, { isOnline: wasOnline });
     }
     server.close();
     mockOsrmServer.close();

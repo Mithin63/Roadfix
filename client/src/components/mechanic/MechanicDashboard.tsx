@@ -55,7 +55,7 @@ export const MechanicDashboard: React.FC<MechanicDashboardProps> = ({
         if (user) {
           api.updateMechanicStatus(
             user.id,
-            profile ? profile.isOnline : true,
+            undefined,
             pos.coords.latitude,
             pos.coords.longitude,
             pos.coords.accuracy
@@ -69,7 +69,7 @@ export const MechanicDashboard: React.FC<MechanicDashboardProps> = ({
           setGpsStatus('unavailable');
         }
         if (user) {
-          api.updateMechanicStatus(user.id, profile ? profile.isOnline : true, undefined, undefined, undefined, true).catch(() => {});
+          api.updateMechanicStatus(user.id, undefined, undefined, undefined, undefined, true).catch(() => {});
         }
       },
       { timeout: 8000, enableHighAccuracy: true }
@@ -136,13 +136,13 @@ export const MechanicDashboard: React.FC<MechanicDashboardProps> = ({
     }
     try {
       const validCoords = typeof lat === 'number' && typeof lng === 'number' && Number.isFinite(lat) && Number.isFinite(lng) && (lat !== 0 || lng !== 0);
-      await api.updateMechanicStatus(
+      const res = await api.updateMechanicStatus(
         user.id,
         newStatus,
         validCoords ? lat : undefined,
         validCoords ? lng : undefined
       );
-      setProfile({ ...profile, isOnline: newStatus, currentLat: lat, currentLng: lng });
+      setProfile(res.profile || { ...profile, isOnline: newStatus, currentLat: lat, currentLng: lng });
     } catch (err: any) {
       setActionError(err?.message || 'Failed to update online status. Check your connection.');
       setLastRetryAction(() => () => handleToggleOnline());
@@ -218,12 +218,17 @@ export const MechanicDashboard: React.FC<MechanicDashboardProps> = ({
               <span className="font-signature text-base text-[#FFB51B] dark:text-[#FFB51B] light:text-[#D99000] font-semibold -rotate-1 select-none whitespace-nowrap hidden sm:inline-block">
                 "Ready when you need us."
               </span>
-              {profile?.isVerified && (
+              {profile?.isVerified ? (
                 <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#10B981]/20 text-[#10B981] border border-[#10B981]/30 text-[10px] font-bold">
                   <ShieldCheck className="w-3.5 h-3.5" />
                   Verified Pro
                 </span>
-              )}
+              ) : profile ? (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/30 text-[10px] font-bold">
+                  <Clock className="w-3.5 h-3.5" />
+                  Pending Verification
+                </span>
+              ) : null}
             </div>
             <p className="text-xs text-[#94A3B8]">{profile?.workshopName || 'Certified Mobile Workshop'}</p>
             <div className="flex items-center gap-3 text-xs text-[#94A3B8] mt-1.5 flex-wrap">

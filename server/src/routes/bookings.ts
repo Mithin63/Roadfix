@@ -21,7 +21,8 @@ import {
   calculateRouteAndEta,
   getGpsFreshnessStatus
 } from '../services/routingService';
-import { findMatchingMechanics } from '../services/matchingService';
+import { findMatchingMechanics, evaluateMechanicCompatibility } from '../services/matchingService';
+import { PROBLEM_CATALOG } from '../data/seeds';
 
 const router = Router();
 
@@ -278,17 +279,26 @@ router.post('/', authenticateToken, async (req: AuthenticatedRequest, res: Respo
     }
   }
 
-  // Smart Mechanic Allocation & Busy/Offline Validation
+  // Smart Mechanic Allocation & Busy/Offline/Verified/Compatibility Validation
   let mechanicId: string | undefined = req.body.mechanicId;
+  const catalogEquipment =
+    PROBLEM_CATALOG.find(p => p.id === resolvedProblem)?.requiredEquipment || [];
   const requiredEquipment: string[] = Array.isArray(aiDiagnosis?.requiredEquipment)
     ? aiDiagnosis.requiredEquipment
-    : ['Standard Roadside Repair Kit'];
+    : catalogEquipment;
 
   if (mechanicId) {
     const requestedMech = db.getUser(mechanicId);
     const requestedProf = db.getMechanicProfile(mechanicId);
     if (!requestedMech || !requestedProf || requestedMech.isBlocked) {
       return res.status(404).json({ success: false, message: 'Selected mechanic was not found or is unavailable.' });
+    }
+    if (!requestedProf.isVerified) {
+      return res.status(403).json({
+        success: false,
+        code: 'MECHANIC_NOT_VERIFIED',
+        message: `Mechanic ${requestedMech.name} is pending administrator verification and cannot be assigned yet.`
+      });
     }
     if (!requestedProf.isOnline) {
       return res.status(409).json({
@@ -310,6 +320,21 @@ router.post('/', authenticateToken, async (req: AuthenticatedRequest, res: Respo
         success: false,
         code: 'VEHICLE_NOT_SUPPORTED',
         message: `Mechanic ${requestedMech.name} does not service '${vehicle.type}' vehicles (supported: ${requestedProf.supportedVehicleTypes.join(', ')}).`
+      });
+    }
+    const compat = evaluateMechanicCompatibility({
+      equipment: requestedProf.equipment || [],
+      skills: requestedProf.skills || [],
+      problemTypes: resolvedProblemTypes,
+      requiredEquipment
+    });
+    if (!compat.compatible) {
+      return res.status(400).json({
+        success: false,
+        code: 'INCOMPATIBLE_MECHANIC',
+        message: !compat.hasRequiredEquipment
+          ? `Mechanic ${requestedMech.name} lacks required equipment for this breakdown (missing: ${compat.missingEquipment.slice(0, 3).join(', ')}).`
+          : `Mechanic ${requestedMech.name} does not list compatible skills/tools for '${resolvedProblem.replace(/_/g, ' ')}'.`
       });
     }
     const preCheckCoords = validateCoordinates(requestedProf.currentLat, requestedProf.currentLng);
@@ -694,12 +719,12 @@ const handleStatusUpdate = async (req: AuthenticatedRequest, res: Response) => {
       const statusCode = err instanceof DatabasePersistenceError ? err.statusCode : 500;
       return res.status(statusCode).json({ success: false, message: err?.message || 'Failed to persist mechanic coordinates.' });
     }
-    db.updateMechanicProfile(updated.mechanicId, {
+    await db.updateMechanicProfile(updated.mechanicId, {
       currentLat: validMechCoords.lat,
       currentLng: validMechCoords.lng,
       lastLocationUpdatedAt: now,
       gpsStatus: 'live'
-    });
+    }).catch(() => {});
   }
 
   res.json({ success: true, booking: enrichBookingWithLiveTelemetry(updated) });
