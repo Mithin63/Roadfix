@@ -52,7 +52,8 @@ const MainAppContent: React.FC = () => {
   const [chatBookingId, setChatBookingId] = useState<string>('');
 
   // Selected active job for mechanic job screen
-  const [activeMechanicJobId, setActiveMechanicJobId] = useState<string>('RF-2026-00125');
+  const [activeMechanicJobId, setActiveMechanicJobId] = useState<string>('');
+  const [trackingRefreshKey, setTrackingRefreshKey] = useState<number>(0);
 
   // Switch tabs cleanly when role changes
   React.useEffect(() => {
@@ -219,6 +220,7 @@ const MainAppContent: React.FC = () => {
             currentTab === 'tracking' ? (
               <TrackingScreen
                 bookingId={activeTrackingBookingId || paymentBookingId}
+                refreshKey={trackingRefreshKey}
                 onOpenChat={handleOpenChat}
                 onOpenPayment={handleOpenPayment}
                 onOpenReview={handleOpenReview}
@@ -296,10 +298,10 @@ const MainAppContent: React.FC = () => {
       />
 
       <PaymentModal
-        bookingId={paymentBookingId || 'RR-2026-00125'}
+        bookingId={paymentBookingId}
         isOpen={isPaymentModalOpen}
         onClose={() => setIsPaymentModalOpen(false)}
-        onPaymentSuccess={() => {}}
+        onPaymentSuccess={() => setTrackingRefreshKey(k => k + 1)}
       />
 
       <ReviewModal
@@ -310,7 +312,7 @@ const MainAppContent: React.FC = () => {
       />
 
       <ChatDrawer
-        bookingId={chatBookingId || 'RR-2026-00125'}
+        bookingId={chatBookingId}
         isOpen={isChatOpen}
         onClose={() => setIsChatOpen(false)}
       />

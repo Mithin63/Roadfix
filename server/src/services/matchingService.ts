@@ -396,7 +396,7 @@ export async function findMatchingMechanics(params: {
   }
 
   // Enrich top-K selected mechanics with real routing distance & ETA when routing service is configured
-  if (process.env.ROUTING_API_URL?.trim() && selected.length > 0) {
+  if ((process.env.ROUTING_API_URL || process.env.OSRM_BASE_URL)?.trim() && selected.length > 0) {
     await Promise.all(
       selected.map(async (m) => {
         const prof = db.getMechanicProfile(m.mechanicId);

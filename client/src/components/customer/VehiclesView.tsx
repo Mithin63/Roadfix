@@ -3,7 +3,7 @@ import { useAuth } from '../../context/AuthContext';
 import { api } from '../../services/api';
 import { Vehicle } from '../../types';
 import { VehicleFormFields, VehicleFormData } from '../common/VehicleFormFields';
-import { Car, Plus, Trash2, Calendar, Gauge, Fuel, ArrowLeft } from 'lucide-react';
+import { Car, Plus, Trash2, Calendar, Gauge, Fuel, ArrowLeft, AlertCircle } from 'lucide-react';
 
 interface VehiclesViewProps {
   onBack?: () => void;
@@ -13,6 +13,9 @@ export const VehiclesView: React.FC<VehiclesViewProps> = ({ onBack }) => {
   const { user } = useAuth();
   const [vehicles, setVehicles] = useState<Vehicle[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [formError, setFormError] = useState<string | null>(null);
+  const [isAdding, setIsAdding] = useState(false);
   const [showAdd, setShowAdd] = useState(false);
   const [newVehicle, setNewVehicle] = useState<VehicleFormData>({
     type: '',
@@ -28,10 +31,11 @@ export const VehiclesView: React.FC<VehiclesViewProps> = ({ onBack }) => {
     if (!user) return;
     try {
       setLoading(true);
+      setLoadError(null);
       const res = await api.getVehicles(user.id);
       setVehicles(res.vehicles || []);
-    } catch (err) {
-      console.error(err);
+    } catch (err: any) {
+      setLoadError(err?.message || 'Unable to load saved vehicles.');
     } finally {
       setLoading(false);
     }
@@ -43,7 +47,9 @@ export const VehiclesView: React.FC<VehiclesViewProps> = ({ onBack }) => {
 
   const handleAdd = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!user || !newVehicle.type || !newVehicle.make || !newVehicle.model || !newVehicle.regNo) return;
+    if (isAdding || !user || !newVehicle.type || !newVehicle.make || !newVehicle.model || !newVehicle.regNo) return;
+    setIsAdding(true);
+    setFormError(null);
     try {
       await api.addVehicle({
         type: newVehicle.type,
@@ -66,18 +72,21 @@ export const VehiclesView: React.FC<VehiclesViewProps> = ({ onBack }) => {
       });
       setShowAdd(false);
       fetchVehicles();
-    } catch (err) {
-      console.error(err);
+    } catch (err: any) {
+      setFormError(err?.message || 'Could not save vehicle. Please retry.');
+    } finally {
+      setIsAdding(false);
     }
   };
 
   const handleDelete = async (id: string) => {
     if (!confirm('Are you sure you want to remove this vehicle?')) return;
+    setLoadError(null);
     try {
       await api.deleteVehicle(id);
       setVehicles(prev => prev.filter(v => v.id !== id));
-    } catch (err) {
-      console.error(err);
+    } catch (err: any) {
+      setLoadError(err?.message || 'Could not delete vehicle. Please retry.');
     }
   };
 
@@ -110,12 +119,33 @@ export const VehiclesView: React.FC<VehiclesViewProps> = ({ onBack }) => {
         </button>
       </div>
 
+      {loadError && (
+        <div className="p-4 rounded-2xl bg-red-950/60 border border-red-500/40 text-red-200 text-xs flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />
+            <span>{loadError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={fetchVehicles}
+            className="px-3 py-1 rounded-lg bg-red-500 text-white font-bold text-[11px] shrink-0"
+          >
+            Retry
+          </button>
+        </div>
+      )}
+
       {showAdd && (
         <form onSubmit={handleAdd} className="p-5 rounded-2xl bg-[#111A2E] border border-[#1E2C48] space-y-4">
           <div className="flex items-center justify-between">
             <h3 className="text-sm font-extrabold text-[#F1F5F9] font-heading">Add New Vehicle Details</h3>
             <span className="text-[11px] text-[#94A3B8]">Searchable dropdowns • starts blank</span>
           </div>
+          {formError && (
+            <div className="p-3 rounded-xl bg-red-950/70 border border-red-500/50 text-red-200 text-xs">
+              {formError}
+            </div>
+          )}
           <VehicleFormFields
             data={newVehicle}
             onChange={setNewVehicle}
@@ -124,10 +154,10 @@ export const VehiclesView: React.FC<VehiclesViewProps> = ({ onBack }) => {
           <div className="flex justify-end pt-2">
             <button
               type="submit"
-              disabled={!newVehicle.type || !newVehicle.make || !newVehicle.model || !newVehicle.regNo}
+              disabled={isAdding || !newVehicle.type || !newVehicle.make || !newVehicle.model || !newVehicle.regNo}
               className="px-6 py-2.5 rounded-xl bg-[#FFB51B] hover:bg-[#FFD166] disabled:opacity-50 text-[#080D1C] font-extrabold text-xs shadow-md transition-colors btn-primary-amber"
             >
-              Save Vehicle to Garage
+              {isAdding ? 'Saving...' : 'Save Vehicle to Garage'}
             </button>
           </div>
         </form>

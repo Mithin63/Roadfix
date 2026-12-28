@@ -138,6 +138,8 @@ async function runTests() {
     // 3. User Registration, Password Hashing & Security
     console.log('\n▶ [TEST 3] Testing Registration, Hashing & Duplicate Email Protection...');
     const ts = Date.now();
+    const uniqPhone = (prefix: string) => `+91 ${prefix}${String(ts).slice(-7)}7`;
+    const regPhone = uniqPhone('91');
     const regEmail = `testdriver_${ts}@example.com`;
     const regPassword = 'SuperSecurePassword@2026';
     const regRes = await fetch(`${baseUrl}/api/auth/register`, {
@@ -146,7 +148,7 @@ async function runTests() {
       body: JSON.stringify({
         name: 'Arun Kumar',
         email: regEmail,
-        phone: '+91 98765 43210',
+        phone: regPhone,
         password: regPassword,
         role: 'customer',
         lat: 19.0596,
@@ -165,12 +167,27 @@ async function runTests() {
       body: JSON.stringify({
         name: 'Attacker',
         email: regEmail,
-        phone: '+91 99999 00000',
+        phone: uniqPhone('99'),
         password: 'HijackedPassword',
         role: 'customer'
       })
     });
     assert(dupRegRes.status === 409, 'Duplicate registration returns 409 Conflict (no account takeover)');
+
+    // Duplicate phone registration attempt must return 409 DUPLICATE_PHONE
+    const dupPhoneRes = await fetch(`${baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Duplicate Phone User',
+        email: `dupphone_${ts}@example.com`,
+        phone: regPhone.replace(/\s+/g, ''),
+        password: 'SomePassword@123',
+        role: 'customer'
+      })
+    });
+    const dupPhoneData: any = await dupPhoneRes.json();
+    assert(dupPhoneRes.status === 409 && dupPhoneData.code === 'DUPLICATE_PHONE', 'Duplicate phone registration rejected with 409 DUPLICATE_PHONE');
 
     const storedUser = db.getUserByEmail(regEmail);
     assert(!!storedUser && storedUser.password !== regPassword && storedUser.password!.startsWith('$2'), 'Password hashed with bcrypt in DB');
@@ -184,7 +201,7 @@ async function runTests() {
       body: JSON.stringify({
         name: 'Other Driver',
         email: cust2Email,
-        phone: '+91 91111 22222',
+        phone: uniqPhone('92'),
         password: 'OtherPassword@123',
         role: 'customer'
       })
@@ -629,6 +646,10 @@ async function runTests() {
     const fallbackRoute = await calculateRouteAndEta(19.0570, 72.8350, 19.0680, 72.8510);
     assert(fallbackRoute.distanceSource === 'haversine_estimate' && fallbackRoute.roadDistanceKm > fallbackRoute.straightLineDistanceKm && Boolean(fallbackRoute.routingError), 'Routing outage falls back gracefully to Haversine road-factor estimate');
     delete process.env.ROUTING_API_URL;
+    process.env.OSRM_BASE_URL = mockOsrmUrl;
+    const osrmBaseRoute = await calculateRouteAndEta(19.0570, 72.8350, 19.0680, 72.8510);
+    assert(osrmBaseRoute.distanceSource === 'routing_service' && osrmBaseRoute.roadDistanceKm === 4.8, 'OSRM_BASE_URL routing service fallback variable also works');
+    delete process.env.OSRM_BASE_URL;
 
     // 12. Authoritative GST Payment, Invoice, Review Validation, Admin Stats & Restart Persistence
     console.log('\n▶ [TEST 12] Testing GST Payment Truth, Review Attribution/Validation & Restart Persistence...');
@@ -671,6 +692,14 @@ async function runTests() {
     });
     assert(preTaxPayRes.status === 400, 'Pre-GST subtotal payment amount rejected with 400 AMOUNT_MISMATCH');
 
+    // Reject negative pricing before payment
+    const negPricingRes = await fetch(`${baseUrl}/api/bookings/${bookingId}/pricing`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${mechToken}` },
+      body: JSON.stringify({ labour: -50 })
+    });
+    assert(negPricingRes.status === 400, 'Negative pricing update rejected with 400');
+
     const payRes = await fetch(`${baseUrl}/api/payments/process`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
@@ -679,6 +708,14 @@ async function runTests() {
     const payData: any = await payRes.json();
     assert(payRes.status === 200 && payData.payment.status === 'success', 'Payment succeeded with authoritative GST-inclusive amount');
     assert(payData.payment.amount === payData.invoice.total && payData.invoice.total === expectedTotals.subtotal + expectedTotals.tax, 'Payment amount and invoice GST-inclusive total match exactly');
+
+    // Reject post-payment pricing and spare-part mutations
+    const postPayPriceRes = await fetch(`${baseUrl}/api/bookings/${bookingId}/pricing`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${mechToken}` },
+      body: JSON.stringify({ labour: 999 })
+    });
+    assert(postPayPriceRes.status === 400, 'Pricing mutation after payment_completed rejected with 400');
 
     const dupPayRes = await fetch(`${baseUrl}/api/payments/process`, {
       method: 'POST',
@@ -771,7 +808,7 @@ async function runTests() {
       body: JSON.stringify({
         name: 'No GPS User',
         email: noGpsRegEmail,
-        phone: '+91 90000 11111',
+        phone: uniqPhone('93'),
         password: 'Password123',
         role: 'customer'
       })
@@ -789,7 +826,7 @@ async function runTests() {
       body: JSON.stringify({
         name: 'Bad GPS User',
         email: `badgps_${ts}@example.com`,
-        phone: '+91 90000 22222',
+        phone: uniqPhone('94'),
         password: 'Password123',
         role: 'customer',
         lat: 0,
@@ -1142,7 +1179,7 @@ async function runTests() {
       body: JSON.stringify({
         name: 'Nashik Zone Customer',
         email: `nashik_cust_${ts}@example.com`,
-        phone: '+91 98000 55555',
+        phone: uniqPhone('95'),
         password: 'Password@123',
         role: 'customer',
         lat: zoneCustLat,

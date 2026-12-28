@@ -303,15 +303,15 @@ export const MechanicDashboard: React.FC<MechanicDashboardProps> = ({
         <div className="p-5 rounded-2xl bg-[#111A2E] border border-[#1E2C48] space-y-1">
           <span className="text-[10px] uppercase font-bold text-[#94A3B8] tracking-wider font-heading">Today's Earnings</span>
           <div className="text-2xl font-black text-[#10B981] font-mono">
-            ₹{profile?.todayEarnings || 2450}
+            ₹{(profile?.todayEarnings ?? 0).toLocaleString()}
           </div>
-          <span className="text-[10px] text-[#64748B]">Instant payout eligible</span>
+          <span className="text-[10px] text-[#64748B]">Settled today</span>
         </div>
 
         <div className="p-5 rounded-2xl bg-[#111A2E] border border-[#1E2C48] space-y-1">
           <span className="text-[10px] uppercase font-bold text-[#94A3B8] tracking-wider font-heading">Total Revenue</span>
           <div className="text-2xl font-black text-[#FFB51B] font-mono">
-            ₹{((profile?.totalEarnings || 384000) / 1000).toFixed(1)}k
+            ₹{((profile?.totalEarnings ?? 0) / 1000).toFixed(1)}k
           </div>
           <span className="text-[10px] text-[#64748B]">Lifetime on Roadfix</span>
         </div>
@@ -319,18 +319,18 @@ export const MechanicDashboard: React.FC<MechanicDashboardProps> = ({
         <div className="p-5 rounded-2xl bg-[#111A2E] border border-[#1E2C48] space-y-1">
           <span className="text-[10px] uppercase font-bold text-[#94A3B8] tracking-wider font-heading">Completed Repairs</span>
           <div className="text-2xl font-black text-[#38BDF8] font-mono">
-            {profile?.totalRepairs || 412}
+            {profile?.totalRepairs ?? 0}
           </div>
-          <span className="text-[10px] text-[#64748B]">Zero safety incidents</span>
+          <span className="text-[10px] text-[#64748B]">Verified service jobs</span>
         </div>
 
         <div className="p-5 rounded-2xl bg-[#111A2E] border border-[#1E2C48] space-y-1">
           <span className="text-[10px] uppercase font-bold text-[#94A3B8] tracking-wider font-heading">Customer Rating</span>
           <div className="text-2xl font-black text-[#FFB51B] font-mono flex items-center gap-1">
-            <span>{profile?.rating || 4.9}</span>
+            <span>{profile?.rating ?? 5.0}</span>
             <Star className="w-5 h-5 fill-[#FFB51B] text-[#FFB51B]" />
           </div>
-          <span className="text-[10px] text-[#64748B]">Top 5% in Mumbai</span>
+          <span className="text-[10px] text-[#64748B]">{profile?.reviewCount ?? 0} customer review(s)</span>
         </div>
       </div>
 
@@ -509,30 +509,36 @@ export const MechanicDashboard: React.FC<MechanicDashboardProps> = ({
           <Star className="w-4 h-4 text-[#FFB51B]" />
           Recent Customer Reviews & Feedback
         </h3>
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          {reviews.slice(0, 4).map((rev) => (
-            <div key={rev.id} className="p-4 rounded-2xl bg-[#111A2E] border border-[#1E2C48] space-y-2">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-2.5">
-                  <img
-                    src={rev.customerAvatar}
-                    alt={rev.customerName}
-                    className="w-7 h-7 rounded-full object-cover"
-                  />
-                  <div>
-                    <span className="text-xs font-bold text-[#F1F5F9] block font-heading">{rev.customerName}</span>
-                    <span className="text-[10px] text-[#94A3B8]">{new Date(rev.createdAt).toLocaleDateString()}</span>
+        {reviews.length === 0 ? (
+          <div className="p-6 rounded-2xl bg-[#111A2E] border border-[#1E2C48] text-center text-xs text-[#94A3B8]">
+            No customer reviews submitted yet.
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            {reviews.slice(0, 4).map((rev) => (
+              <div key={rev.id} className="p-4 rounded-2xl bg-[#111A2E] border border-[#1E2C48] space-y-2">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-2.5">
+                    <img
+                      src={rev.customerAvatar}
+                      alt={rev.customerName}
+                      className="w-7 h-7 rounded-full object-cover"
+                    />
+                    <div>
+                      <span className="text-xs font-bold text-[#F1F5F9] block font-heading">{rev.customerName}</span>
+                      <span className="text-[10px] text-[#94A3B8]">{new Date(rev.createdAt).toLocaleDateString()}</span>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1 text-[#FFB51B] text-xs font-bold">
+                    <span>{rev.overallRating}</span>
+                    <Star className="w-3.5 h-3.5 fill-[#FFB51B] text-[#FFB51B]" />
                   </div>
                 </div>
-                <div className="flex items-center gap-1 text-[#FFB51B] text-xs font-bold">
-                  <span>{rev.overallRating}</span>
-                  <Star className="w-3.5 h-3.5 fill-[#FFB51B] text-[#FFB51B]" />
-                </div>
+                <p className="text-xs text-[#94A3B8] italic">"{rev.comment}"</p>
               </div>
-              <p className="text-xs text-[#94A3B8] italic">"{rev.comment}"</p>
-            </div>
-          ))}
-        </div>
+            ))}
+          </div>
+        )}
       </div>
     </div>
   );

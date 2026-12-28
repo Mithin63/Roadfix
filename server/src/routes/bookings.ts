@@ -261,7 +261,7 @@ router.post('/', authenticateToken, async (req: AuthenticatedRequest, res: Respo
         lastServiceDate: new Date().toISOString().split('T')[0],
         odometerKm: 10000
       };
-      db.addVehicle(vehicle);
+      await db.addVehicle(vehicle);
     } else {
       vehicle = {
         id: `veh-${Date.now()}`,
@@ -734,7 +734,7 @@ router.patch('/:id/status', authenticateToken, handleStatusUpdate);
 router.put('/:id/status', authenticateToken, handleStatusUpdate);
 
 // Add spare part to booking (assigned mechanic or admin)
-router.post('/:id/spare-parts', authenticateToken, (req: AuthenticatedRequest, res: Response) => {
+router.post('/:id/spare-parts', authenticateToken, async (req: AuthenticatedRequest, res: Response) => {
   const { id } = req.params;
   const caller = req.user!;
   const booking = db.getBooking(id);
@@ -744,24 +744,32 @@ router.post('/:id/spare-parts', authenticateToken, (req: AuthenticatedRequest, r
   if (caller.role !== 'admin' && booking.mechanicId !== caller.id) {
     return res.status(403).json({ success: false, message: 'Forbidden: Only assigned mechanic can add spare parts.' });
   }
+  if (booking.status === 'payment_completed' || booking.status === 'cancelled') {
+    return res.status(400).json({ success: false, message: `Cannot add spare parts after booking is '${booking.status}'.` });
+  }
 
   const { name, quantity, price } = req.body;
-  if (!name || price === undefined || Number(price) <= 0) {
+  if (!name || price === undefined || !Number.isFinite(Number(price)) || Number(price) <= 0) {
     return res.status(400).json({ success: false, message: 'Valid part name and positive price are required' });
   }
 
   const part: SparePart = {
-    name,
+    name: String(name).trim(),
     quantity: Math.max(1, Number(quantity) || 1),
     price: Number(price)
   };
 
-  const updated = db.addSparePartToBooking(id, part);
-  res.json({ success: true, booking: enrichBookingWithLiveTelemetry(updated!) });
+  try {
+    const updated = await db.addSparePartToBooking(id, part);
+    res.json({ success: true, booking: enrichBookingWithLiveTelemetry(updated!) });
+  } catch (err: any) {
+    const statusCode = err instanceof DatabasePersistenceError ? err.statusCode : 500;
+    return res.status(statusCode).json({ success: false, message: err?.message || 'Failed to persist spare part.' });
+  }
 });
 
 // Request additional charge (assigned mechanic or admin)
-router.post('/:id/additional-charge', authenticateToken, (req: AuthenticatedRequest, res: Response) => {
+router.post('/:id/additional-charge', authenticateToken, async (req: AuthenticatedRequest, res: Response) => {
   const { id } = req.params;
   const caller = req.user!;
   const booking = db.getBooking(id);
@@ -771,26 +779,34 @@ router.post('/:id/additional-charge', authenticateToken, (req: AuthenticatedRequ
   if (caller.role !== 'admin' && booking.mechanicId !== caller.id) {
     return res.status(403).json({ success: false, message: 'Forbidden: Only assigned mechanic can request additional charges.' });
   }
+  if (booking.status === 'payment_completed' || booking.status === 'cancelled') {
+    return res.status(400).json({ success: false, message: `Cannot request additional charges after booking is '${booking.status}'.` });
+  }
 
   const { description, amount } = req.body;
-  if (!description || amount === undefined || Number(amount) <= 0) {
+  if (!description || amount === undefined || !Number.isFinite(Number(amount)) || Number(amount) <= 0) {
     return res.status(400).json({ success: false, message: 'Description and positive amount are required' });
   }
 
   const charge: AdditionalCharge = {
-    id: `chg-${Date.now()}`,
-    description,
+    id: `chg-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`,
+    description: String(description).trim(),
     amount: Number(amount),
     approvedByCustomer: false,
     requestedAt: new Date().toISOString()
   };
 
-  const updated = db.addAdditionalChargeToBooking(id, charge);
-  res.json({ success: true, booking: enrichBookingWithLiveTelemetry(updated!), charge });
+  try {
+    const updated = await db.addAdditionalChargeToBooking(id, charge);
+    res.json({ success: true, booking: enrichBookingWithLiveTelemetry(updated!), charge });
+  } catch (err: any) {
+    const statusCode = err instanceof DatabasePersistenceError ? err.statusCode : 500;
+    return res.status(statusCode).json({ success: false, message: err?.message || 'Failed to persist additional charge.' });
+  }
 });
 
 // Customer approves or rejects additional charge
-router.post('/:id/approve-charge', authenticateToken, (req: AuthenticatedRequest, res: Response) => {
+router.post('/:id/approve-charge', authenticateToken, async (req: AuthenticatedRequest, res: Response) => {
   const { id } = req.params;
   const caller = req.user!;
   const booking = db.getBooking(id);
@@ -800,22 +816,29 @@ router.post('/:id/approve-charge', authenticateToken, (req: AuthenticatedRequest
   if (caller.role !== 'admin' && booking.customerId !== caller.id) {
     return res.status(403).json({ success: false, message: 'Forbidden: Only the booking customer can approve charges.' });
   }
+  if (booking.status === 'payment_completed' || booking.status === 'cancelled') {
+    return res.status(400).json({ success: false, message: `Cannot approve charges after booking is '${booking.status}'.` });
+  }
 
   const { chargeId, approved } = req.body;
   if (!chargeId || typeof approved !== 'boolean') {
     return res.status(400).json({ success: false, message: 'chargeId and approved boolean are required' });
   }
 
-  const updated = db.approveAdditionalCharge(id, chargeId, approved);
-  if (!updated) {
-    return res.status(404).json({ success: false, message: 'Charge not found' });
+  try {
+    const updated = await db.approveAdditionalCharge(id, chargeId, approved);
+    if (!updated) {
+      return res.status(404).json({ success: false, message: 'Charge not found' });
+    }
+    res.json({ success: true, booking: enrichBookingWithLiveTelemetry(updated) });
+  } catch (err: any) {
+    const statusCode = err instanceof DatabasePersistenceError ? err.statusCode : 500;
+    return res.status(statusCode).json({ success: false, message: err?.message || 'Failed to persist charge decision.' });
   }
-
-  res.json({ success: true, booking: enrichBookingWithLiveTelemetry(updated) });
 });
 
 // Update pricing and notes (assigned mechanic or admin)
-router.patch('/:id/pricing', authenticateToken, (req: AuthenticatedRequest, res: Response) => {
+router.patch('/:id/pricing', authenticateToken, async (req: AuthenticatedRequest, res: Response) => {
   const { id } = req.params;
   const caller = req.user!;
   const booking = db.getBooking(id);
@@ -825,18 +848,37 @@ router.patch('/:id/pricing', authenticateToken, (req: AuthenticatedRequest, res:
   if (caller.role !== 'admin' && booking.mechanicId !== caller.id) {
     return res.status(403).json({ success: false, message: 'Forbidden: Only assigned mechanic can update pricing and notes.' });
   }
+  if (booking.status === 'payment_completed' || booking.status === 'cancelled') {
+    return res.status(400).json({ success: false, message: `Cannot modify pricing after booking is '${booking.status}'.` });
+  }
 
   const { baseService, travelCharge, labour, parts, workPerformed, mechanicDiagnosisNotes, isFinal } = req.body;
 
   const pricingUpdates: any = {};
-  if (baseService !== undefined) pricingUpdates.baseService = Number(baseService);
-  if (travelCharge !== undefined) pricingUpdates.travelCharge = Number(travelCharge);
-  if (labour !== undefined) pricingUpdates.labour = Number(labour);
-  if (parts !== undefined) pricingUpdates.parts = Number(parts);
+  const numericFields: Array<[string, unknown]> = [
+    ['baseService', baseService],
+    ['travelCharge', travelCharge],
+    ['labour', labour],
+    ['parts', parts]
+  ];
+  for (const [field, val] of numericFields) {
+    if (val !== undefined) {
+      const parsed = Number(val);
+      if (!Number.isFinite(parsed) || parsed < 0) {
+        return res.status(400).json({ success: false, message: `${field} must be a valid non-negative number.` });
+      }
+      pricingUpdates[field] = parsed;
+    }
+  }
   if (isFinal !== undefined) pricingUpdates.isFinal = Boolean(isFinal);
 
-  const updated = db.updateBookingPricing(id, pricingUpdates, workPerformed, mechanicDiagnosisNotes);
-  res.json({ success: true, booking: enrichBookingWithLiveTelemetry(updated!) });
+  try {
+    const updated = await db.updateBookingPricing(id, pricingUpdates, workPerformed, mechanicDiagnosisNotes);
+    res.json({ success: true, booking: enrichBookingWithLiveTelemetry(updated!) });
+  } catch (err: any) {
+    const statusCode = err instanceof DatabasePersistenceError ? err.statusCode : 500;
+    return res.status(statusCode).json({ success: false, message: err?.message || 'Failed to persist pricing update.' });
+  }
 });
 
 export default router;

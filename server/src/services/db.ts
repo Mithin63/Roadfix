@@ -441,6 +441,8 @@ class DatabaseStore {
 
       // Generate invoice if completed
       if (b.status === 'payment_completed' || b.pricing.isFinal) {
+        const sub = Math.round(b.pricing.total);
+        const tax = Math.round(sub * 0.18);
         const inv: Invoice = {
           invoiceNumber: `INV-${b.id.replace('RR-', '')}`,
           bookingId: b.id,
@@ -460,9 +462,9 @@ class DatabaseStore {
             ...b.spareParts.map(p => ({ description: `${p.name} (Qty: ${p.quantity})`, amount: p.price * p.quantity })),
             ...b.additionalCharges.filter(c => c.approvedByCustomer).map(c => ({ description: c.description, amount: c.amount }))
           ],
-          subtotal: b.pricing.total,
-          tax: Math.round(b.pricing.total * 0.18),
-          total: Math.round(b.pricing.total * 1.18),
+          subtotal: sub,
+          tax,
+          total: sub + tax,
           paymentMethod: 'UPI / Digital Payment',
           paymentStatus: 'paid',
           paidAt: b.completedAt || b.createdAt
@@ -485,6 +487,21 @@ class DatabaseStore {
 
   getUserByEmail(email: string): User | undefined {
     return Array.from(this.users.values()).find(u => u.email.toLowerCase() === email.toLowerCase());
+  }
+
+  getUserByPhone(phone: string): User | undefined {
+    const normalize = (p: string) => p.replace(/\D/g, '');
+    const target = normalize(phone);
+    if (!target) return undefined;
+    return Array.from(this.users.values()).find(u => {
+      const existing = normalize(u.phone || '');
+      if (!existing) return false;
+      if (existing === target) return true;
+      if (existing.length >= 10 && target.length >= 10) {
+        return existing.slice(-10) === target.slice(-10);
+      }
+      return false;
+    });
   }
 
   getAllUsers(): User[] {
@@ -601,34 +618,34 @@ class DatabaseStore {
     return this.vehicles.get(id);
   }
 
-  addVehicle(vehicle: Vehicle): Vehicle {
-    this.vehicles.set(vehicle.id, vehicle);
-    this.saveToFile();
-
-    this.persistToMongo('addVehicle', () =>
+  async addVehicle(vehicle: Vehicle): Promise<Vehicle> {
+    await this.persistToMongoStrict('addVehicle', () =>
       VehicleModel.findOneAndUpdate({ id: vehicle.id }, vehicle, { upsert: true, returnDocument: 'after' })
     );
+    this.vehicles.set(vehicle.id, vehicle);
+    this.saveToFile();
     return vehicle;
   }
 
-  deleteVehicle(id: string): boolean {
+  async deleteVehicle(id: string): Promise<boolean> {
+    if (!this.vehicles.has(id)) return false;
+    await this.persistToMongoStrict('deleteVehicle', () => VehicleModel.deleteOne({ id }));
     const res = this.vehicles.delete(id);
     if (res) {
       this.saveToFile();
-      this.persistToMongo('deleteVehicle', () => VehicleModel.deleteOne({ id }));
     }
     return res;
   }
 
-  updateVehicle(id: string, updates: Partial<Vehicle>): Vehicle | undefined {
+  async updateVehicle(id: string, updates: Partial<Vehicle>): Promise<Vehicle | undefined> {
     const existing = this.vehicles.get(id);
     if (!existing) return undefined;
     const updated = { ...existing, ...updates };
-    this.vehicles.set(id, updated);
-    this.saveToFile();
-    this.persistToMongo('updateVehicle', () =>
+    await this.persistToMongoStrict('updateVehicle', () =>
       VehicleModel.findOneAndUpdate({ id }, updated, { upsert: true, returnDocument: 'after' })
     );
+    this.vehicles.set(id, updated);
+    this.saveToFile();
     return updated;
   }
 
@@ -812,36 +829,52 @@ class DatabaseStore {
     return updated;
   }
 
-  addSparePartToBooking(bookingId: string, part: SparePart): Booking | undefined {
+  async addSparePartToBooking(bookingId: string, part: SparePart): Promise<Booking | undefined> {
     const booking = this.bookings.get(bookingId);
     if (!booking) return undefined;
 
-    booking.spareParts.push(part);
-    const partsTotal = booking.spareParts.reduce((sum, p) => sum + p.price * p.quantity, 0);
-    booking.pricing.parts = partsTotal;
-    booking.pricing.total =
-      booking.pricing.baseService +
-      booking.pricing.travelCharge +
-      booking.pricing.labour +
-      booking.pricing.parts +
-      booking.pricing.additionalCharges;
-    booking.updatedAt = new Date().toISOString();
+    const updatedSpareParts = [...(booking.spareParts || []), part];
+    const partsTotal = updatedSpareParts.reduce((sum, p) => sum + p.price * p.quantity, 0);
+    const updatedPricing = {
+      ...booking.pricing,
+      parts: partsTotal,
+      total:
+        booking.pricing.baseService +
+        booking.pricing.travelCharge +
+        booking.pricing.labour +
+        partsTotal +
+        booking.pricing.additionalCharges
+    };
+    const updated: Booking = {
+      ...booking,
+      spareParts: updatedSpareParts,
+      pricing: updatedPricing,
+      updatedAt: new Date().toISOString()
+    };
 
-    this.bookings.set(bookingId, booking);
-    this.saveToFile();
-    this.persistToMongo('addSparePartToBooking', () =>
-      BookingModel.findOneAndUpdate({ id: bookingId }, booking, { upsert: true, returnDocument: 'after' })
+    await this.persistToMongoStrict('addSparePartToBooking', () =>
+      BookingModel.findOneAndUpdate({ id: bookingId }, updated, { upsert: true, returnDocument: 'after' })
     );
-    return booking;
+    this.bookings.set(bookingId, updated);
+    this.saveToFile();
+    return updated;
   }
 
-  addAdditionalChargeToBooking(bookingId: string, charge: AdditionalCharge): Booking | undefined {
+  async addAdditionalChargeToBooking(bookingId: string, charge: AdditionalCharge): Promise<Booking | undefined> {
     const booking = this.bookings.get(bookingId);
     if (!booking) return undefined;
 
-    booking.additionalCharges.push(charge);
-    booking.updatedAt = new Date().toISOString();
+    const updated: Booking = {
+      ...booking,
+      additionalCharges: [...(booking.additionalCharges || []), charge],
+      updatedAt: new Date().toISOString()
+    };
 
+    await this.persistToMongoStrict('addAdditionalChargeToBooking', () =>
+      BookingModel.findOneAndUpdate({ id: bookingId }, updated, { upsert: true, returnDocument: 'after' })
+    );
+
+    this.bookings.set(bookingId, updated);
     // Notify customer to approve
     this.addNotification({
       id: `notif-${Date.now()}-charge`,
@@ -853,66 +886,77 @@ class DatabaseStore {
       read: false,
       createdAt: new Date().toISOString()
     });
-
-    this.bookings.set(bookingId, booking);
     this.saveToFile();
-    this.persistToMongo('addAdditionalChargeToBooking', () =>
-      BookingModel.findOneAndUpdate({ id: bookingId }, booking, { upsert: true, returnDocument: 'after' })
-    );
-    return booking;
+    return updated;
   }
 
-  approveAdditionalCharge(bookingId: string, chargeId: string, approved: boolean): Booking | undefined {
+  async approveAdditionalCharge(bookingId: string, chargeId: string, approved: boolean): Promise<Booking | undefined> {
     const booking = this.bookings.get(bookingId);
     if (!booking) return undefined;
 
-    const chg = booking.additionalCharges.find(c => c.id === chargeId);
-    if (!chg) return undefined;
+    const target = booking.additionalCharges.find(c => c.id === chargeId);
+    if (!target) return undefined;
 
-    chg.approvedByCustomer = approved;
-    const approvedChargesTotal = booking.additionalCharges
+    const updatedCharges = booking.additionalCharges.map(c =>
+      c.id === chargeId ? { ...c, approvedByCustomer: approved } : c
+    );
+    const approvedChargesTotal = updatedCharges
       .filter(c => c.approvedByCustomer)
       .reduce((sum, c) => sum + c.amount, 0);
 
-    booking.pricing.additionalCharges = approvedChargesTotal;
-    booking.pricing.total =
-      booking.pricing.baseService +
-      booking.pricing.travelCharge +
-      booking.pricing.labour +
-      booking.pricing.parts +
-      booking.pricing.additionalCharges;
-    booking.updatedAt = new Date().toISOString();
+    const updatedPricing = {
+      ...booking.pricing,
+      additionalCharges: approvedChargesTotal,
+      total:
+        booking.pricing.baseService +
+        booking.pricing.travelCharge +
+        booking.pricing.labour +
+        booking.pricing.parts +
+        approvedChargesTotal
+    };
+    const updated: Booking = {
+      ...booking,
+      additionalCharges: updatedCharges,
+      pricing: updatedPricing,
+      updatedAt: new Date().toISOString()
+    };
 
-    this.bookings.set(bookingId, booking);
-    this.saveToFile();
-    this.persistToMongo('approveAdditionalCharge', () =>
-      BookingModel.findOneAndUpdate({ id: bookingId }, booking, { upsert: true, returnDocument: 'after' })
+    await this.persistToMongoStrict('approveAdditionalCharge', () =>
+      BookingModel.findOneAndUpdate({ id: bookingId }, updated, { upsert: true, returnDocument: 'after' })
     );
-    return booking;
+
+    this.bookings.set(bookingId, updated);
+    this.saveToFile();
+    return updated;
   }
 
-  updateBookingPricing(bookingId: string, pricingUpdates: Partial<Booking['pricing']>, workNotes?: string, diagnosisNotes?: string): Booking | undefined {
+  async updateBookingPricing(bookingId: string, pricingUpdates: Partial<Booking['pricing']>, workNotes?: string, diagnosisNotes?: string): Promise<Booking | undefined> {
     const booking = this.bookings.get(bookingId);
     if (!booking) return undefined;
 
-    if (workNotes !== undefined) booking.workPerformed = workNotes;
-    if (diagnosisNotes !== undefined) booking.mechanicDiagnosisNotes = diagnosisNotes;
+    const mergedPricing = { ...booking.pricing, ...pricingUpdates };
+    mergedPricing.total =
+      mergedPricing.baseService +
+      mergedPricing.travelCharge +
+      mergedPricing.labour +
+      mergedPricing.parts +
+      mergedPricing.additionalCharges;
 
-    booking.pricing = { ...booking.pricing, ...pricingUpdates };
-    booking.pricing.total =
-      booking.pricing.baseService +
-      booking.pricing.travelCharge +
-      booking.pricing.labour +
-      booking.pricing.parts +
-      booking.pricing.additionalCharges;
-    booking.updatedAt = new Date().toISOString();
+    const updated: Booking = {
+      ...booking,
+      ...(workNotes !== undefined ? { workPerformed: workNotes } : {}),
+      ...(diagnosisNotes !== undefined ? { mechanicDiagnosisNotes: diagnosisNotes } : {}),
+      pricing: mergedPricing,
+      updatedAt: new Date().toISOString()
+    };
 
-    this.bookings.set(bookingId, booking);
-    this.saveToFile();
-    this.persistToMongo('updateBookingPricing', () =>
-      BookingModel.findOneAndUpdate({ id: bookingId }, booking, { upsert: true, returnDocument: 'after' })
+    await this.persistToMongoStrict('updateBookingPricing', () =>
+      BookingModel.findOneAndUpdate({ id: bookingId }, updated, { upsert: true, returnDocument: 'after' })
     );
-    return booking;
+
+    this.bookings.set(bookingId, updated);
+    this.saveToFile();
+    return updated;
   }
 
   // Invoices & Payments

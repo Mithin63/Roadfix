@@ -1,5 +1,5 @@
 import { Router, Response } from 'express';
-import { db } from '../services/db';
+import { db, DatabasePersistenceError } from '../services/db';
 import { Vehicle } from '../types';
 import { authenticateToken, AuthenticatedRequest } from '../middleware/auth';
 
@@ -23,7 +23,7 @@ router.get('/', authenticateToken, (req: AuthenticatedRequest, res: Response) =>
 });
 
 // Add a new vehicle
-router.post('/', authenticateToken, (req: AuthenticatedRequest, res: Response) => {
+router.post('/', authenticateToken, async (req: AuthenticatedRequest, res: Response) => {
   const caller = req.user!;
   const { customerId: bodyCustomerId, type, make, model, year, regNo, licensePlate, fuelType, color, odometerKm } = req.body;
 
@@ -42,7 +42,7 @@ router.post('/', authenticateToken, (req: AuthenticatedRequest, res: Response) =
   }
 
   const newVehicle: Vehicle = {
-    id: `veh-${Date.now()}`,
+    id: `veh-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`,
     customerId,
     type: type || 'car',
     make: make.trim(),
@@ -55,12 +55,17 @@ router.post('/', authenticateToken, (req: AuthenticatedRequest, res: Response) =
     odometerKm: Number(odometerKm) || 10000
   };
 
-  db.addVehicle(newVehicle);
-  res.status(201).json({ success: true, vehicle: newVehicle });
+  try {
+    await db.addVehicle(newVehicle);
+    res.status(201).json({ success: true, vehicle: newVehicle });
+  } catch (err: any) {
+    const statusCode = err instanceof DatabasePersistenceError ? err.statusCode : 500;
+    return res.status(statusCode).json({ success: false, message: err?.message || 'Failed to save vehicle.' });
+  }
 });
 
 // Update vehicle details (owner or admin)
-router.put('/:id', authenticateToken, (req: AuthenticatedRequest, res: Response) => {
+router.put('/:id', authenticateToken, async (req: AuthenticatedRequest, res: Response) => {
   const { id } = req.params;
   const caller = req.user!;
   const existing = db.getVehicle(id);
@@ -84,12 +89,17 @@ router.put('/:id', authenticateToken, (req: AuthenticatedRequest, res: Response)
   if (odometerKm !== undefined) updates.odometerKm = Number(odometerKm);
   if (lastServiceDate) updates.lastServiceDate = lastServiceDate;
 
-  const updated = db.updateVehicle(id, updates);
-  res.json({ success: true, vehicle: updated });
+  try {
+    const updated = await db.updateVehicle(id, updates);
+    res.json({ success: true, vehicle: updated });
+  } catch (err: any) {
+    const statusCode = err instanceof DatabasePersistenceError ? err.statusCode : 500;
+    return res.status(statusCode).json({ success: false, message: err?.message || 'Failed to update vehicle.' });
+  }
 });
 
 // Delete vehicle (owner or admin)
-router.delete('/:id', authenticateToken, (req: AuthenticatedRequest, res: Response) => {
+router.delete('/:id', authenticateToken, async (req: AuthenticatedRequest, res: Response) => {
   const { id } = req.params;
   const caller = req.user!;
   const existing = db.getVehicle(id);
@@ -100,8 +110,13 @@ router.delete('/:id', authenticateToken, (req: AuthenticatedRequest, res: Respon
     return res.status(403).json({ success: false, message: 'Forbidden: You do not own this vehicle.' });
   }
 
-  db.deleteVehicle(id);
-  res.json({ success: true, message: 'Vehicle removed successfully' });
+  try {
+    await db.deleteVehicle(id);
+    res.json({ success: true, message: 'Vehicle removed successfully' });
+  } catch (err: any) {
+    const statusCode = err instanceof DatabasePersistenceError ? err.statusCode : 500;
+    return res.status(statusCode).json({ success: false, message: err?.message || 'Failed to delete vehicle.' });
+  }
 });
 
 export default router;

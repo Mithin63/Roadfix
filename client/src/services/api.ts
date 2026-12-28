@@ -268,6 +268,8 @@ export const api = {
     }),
 
   // Payments
+  getPaymentQuote: (bookingId: string) =>
+    fetchJson<{ success: boolean; bookingId: string; subtotal: number; tax: number; total: number }>(`/payments/quote/${bookingId}`),
   processPayment: (payload: {
     bookingId: string;
     customerId: string;

@@ -34,6 +34,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
 }) => {
   const { user } = useAuth();
   const [booking, setBooking] = useState<Booking | null>(null);
+  const [quote, setQuote] = useState<{ subtotal: number; tax: number; total: number } | null>(null);
   const [invoice, setInvoice] = useState<Invoice | null>(null);
   const [loading, setLoading] = useState(true);
   const [selectedMethod, setSelectedMethod] = useState<'upi' | 'card' | 'wallet' | 'cash'>('upi');
@@ -56,15 +57,21 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
   }, [isOpen]);
 
   const loadBillingDetails = () => {
-    if (!bookingId) return;
+    if (!bookingId) {
+      setLoading(false);
+      setLoadError('No booking selected for billing.');
+      return;
+    }
     setLoading(true);
     setPaymentSuccess(false);
     setPaymentError(null);
     setLoadError(null);
     setInvoice(null);
-    api.getBooking(bookingId)
-      .then(res => {
+    setQuote(null);
+    Promise.all([api.getBooking(bookingId), api.getPaymentQuote(bookingId)])
+      .then(([res, quoteRes]) => {
         setBooking(res.booking);
+        setQuote({ subtotal: quoteRes.subtotal, tax: quoteRes.tax, total: quoteRes.total });
         if (res.invoice) setInvoice(res.invoice);
         if (res.booking.status === 'payment_completed') {
           setPaymentSuccess(true);
@@ -84,9 +91,9 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
 
   if (!isOpen) return null;
 
-  const subtotalAmount = Math.max(0, Math.round(booking?.pricing?.total || 0));
-  const gstAmount = Math.round(subtotalAmount * 0.18);
-  const payableTotal = subtotalAmount + gstAmount;
+  const subtotalAmount = quote?.subtotal ?? Math.max(0, Math.round(booking?.pricing?.total || 0));
+  const gstAmount = quote?.tax ?? Math.round(subtotalAmount * 0.18);
+  const payableTotal = quote?.total ?? (subtotalAmount + gstAmount);
 
   const handlePay = async () => {
     if (isProcessing || !booking || !user) return;

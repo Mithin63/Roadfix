@@ -1540,6 +1540,9 @@ export const BreakdownModal: React.FC<BreakdownModalProps> = ({
                                     Verified
                                   </span>
                                 )}
+                                <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                                  Available Online
+                                </span>
                                 <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-800 text-amber-300 border border-slate-700">
                                   Match {mech.matchingScore}%
                                 </span>
@@ -1566,7 +1569,7 @@ export const BreakdownModal: React.FC<BreakdownModalProps> = ({
                                   </span>
                                 )}
                                 <span>•</span>
-                                <span className="text-emerald-400 font-bold">⏱️ ~{mech.etaMinutes} mins ETA</span>
+                                <span className="text-emerald-400 font-bold">⏱️ Est. ~{mech.etaMinutes} mins arrival</span>
                               </div>
 
                               <div className="flex flex-wrap gap-1.5 mt-2">

@@ -216,7 +216,17 @@ router.post('/register', registerRateLimiter, async (req: Request, res: Response
   if (existing) {
     return res.status(409).json({
       success: false,
+      code: 'DUPLICATE_EMAIL',
       message: 'An account with this email already exists. Please sign in instead.'
+    });
+  }
+
+  const existingPhone = db.getUserByPhone(phone.trim());
+  if (existingPhone) {
+    return res.status(409).json({
+      success: false,
+      code: 'DUPLICATE_PHONE',
+      message: 'An account with this phone number already exists. Please sign in instead.'
     });
   }
 
@@ -254,7 +264,7 @@ router.post('/register', registerRateLimiter, async (req: Request, res: Response
 
   const hashedPassword = bcrypt.hashSync(password.trim(), 10);
   const selectedRole = role === 'mechanic' ? 'mechanic' : 'customer';
-  const id = `${selectedRole.substring(0, 4)}-${Date.now()}`;
+  const id = `${selectedRole.substring(0, 4)}-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`;
 
   const newUser: User = {
     id,
@@ -285,17 +295,25 @@ router.post('/register', registerRateLimiter, async (req: Request, res: Response
   }
 
   if (selectedRole === 'customer' && vehicleMake && vehicleModel && vehicleRegNo) {
-    db.addVehicle({
-      id: `veh-${Date.now()}`,
-      customerId: newUser.id,
-      type: vehicleType || 'car',
-      make: vehicleMake.trim(),
-      model: vehicleModel.trim(),
-      year: Number(vehicleYear) || new Date().getFullYear(),
-      regNo: vehicleRegNo.trim().toUpperCase(),
-      fuelType: vehicleFuelType || 'petrol',
-      color: color || 'White'
-    });
+    try {
+      await db.addVehicle({
+        id: `veh-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`,
+        customerId: newUser.id,
+        type: vehicleType || 'car',
+        make: vehicleMake.trim(),
+        model: vehicleModel.trim(),
+        year: Number(vehicleYear) || new Date().getFullYear(),
+        regNo: vehicleRegNo.trim().toUpperCase(),
+        fuelType: vehicleFuelType || 'petrol',
+        color: color || 'White'
+      });
+    } catch (err: any) {
+      const statusCode = err instanceof DatabasePersistenceError ? err.statusCode : 500;
+      return res.status(statusCode).json({
+        success: false,
+        message: err?.message || 'Failed to persist initial vehicle.'
+      });
+    }
   }
 
   if (selectedRole === 'mechanic') {

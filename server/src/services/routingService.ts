@@ -75,7 +75,7 @@ export async function calculateRouteAndEta(
   prepMinutes: number = 4
 ): Promise<RouteCalculationResult> {
   const fallback = estimateRoadDistanceAndEta(fromLat, fromLng, toLat, toLng, prepMinutes);
-  const routingBaseUrl = process.env.ROUTING_API_URL?.trim();
+  const routingBaseUrl = (process.env.ROUTING_API_URL || process.env.OSRM_BASE_URL)?.trim();
 
   if (!routingBaseUrl) {
     return fallback;

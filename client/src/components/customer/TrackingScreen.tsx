@@ -29,6 +29,7 @@ import {
 
 interface TrackingScreenProps {
   bookingId?: string;
+  refreshKey?: number;
   onOpenChat: (bookingId: string) => void;
   onOpenPayment: (bookingId: string) => void;
   onOpenReview: (bookingId: string, mechanicId?: string) => void;
@@ -37,6 +38,7 @@ interface TrackingScreenProps {
 
 export const TrackingScreen: React.FC<TrackingScreenProps> = ({
   bookingId,
+  refreshKey,
   onOpenChat,
   onOpenPayment,
   onOpenReview,
@@ -46,6 +48,7 @@ export const TrackingScreen: React.FC<TrackingScreenProps> = ({
   const [booking, setBooking] = useState<(Booking & { mechanicOnline?: boolean }) | null>(null);
   const [loading, setLoading] = useState(true);
   const [networkError, setNetworkError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
   const [copiedLink, setCopiedLink] = useState(false);
   const [simulatedCall, setSimulatedCall] = useState(false);
   const [showCancelModal, setShowCancelModal] = useState(false);
@@ -89,7 +92,7 @@ export const TrackingScreen: React.FC<TrackingScreenProps> = ({
     fetchBooking();
     const interval = setInterval(fetchBooking, 4000); // 4s live polling
     return () => clearInterval(interval);
-  }, [bookingId, user]);
+  }, [bookingId, user, refreshKey]);
 
   const handleShareTrip = () => {
     if (!booking) return;
@@ -101,23 +104,25 @@ export const TrackingScreen: React.FC<TrackingScreenProps> = ({
 
   const handleApproveCharge = async (chargeId: string, approved: boolean) => {
     if (!booking) return;
+    setActionError(null);
     try {
       const res = await api.approveAdditionalCharge(booking.id, chargeId, approved);
       setBooking(res.booking);
-    } catch (err) {
-      console.error(err);
+    } catch (err: any) {
+      setActionError(err?.message || 'Unable to update additional charge decision. Please retry.');
     }
   };
 
   const handleCancelBooking = async () => {
-    if (!booking) return;
+    if (!booking || isCancelling) return;
+    setActionError(null);
     setIsCancelling(true);
     try {
       const res = await api.updateBookingStatus(booking.id, 'cancelled', `Cancelled by customer: ${cancelReason}`);
       setBooking(res.booking);
       setShowCancelModal(false);
-    } catch (err) {
-      console.error('Failed to cancel booking:', err);
+    } catch (err: any) {
+      setActionError(err?.message || 'Unable to cancel booking. Please retry.');
     } finally {
       setIsCancelling(false);
     }
@@ -232,6 +237,19 @@ export const TrackingScreen: React.FC<TrackingScreenProps> = ({
             className="px-3 py-1 rounded-lg bg-amber-500 text-slate-950 font-bold text-[11px]"
           >
             Retry
+          </button>
+        </div>
+      )}
+
+      {actionError && (
+        <div className="p-3 rounded-2xl bg-red-950/70 border border-red-500/50 text-red-200 text-xs flex items-center justify-between gap-2">
+          <span>⚠️ {actionError}</span>
+          <button
+            type="button"
+            onClick={() => setActionError(null)}
+            className="px-2.5 py-1 rounded-lg bg-red-500 text-white font-bold text-[11px] shrink-0"
+          >
+            Dismiss
           </button>
         </div>
       )}
@@ -437,7 +455,7 @@ export const TrackingScreen: React.FC<TrackingScreenProps> = ({
                 </div>
                 <p className="text-xs text-[#94A3B8] dark:text-[#94A3B8] light:text-[#374151]">Roadfix Mobile Rescue Unit</p>
                 <div className="text-xs text-[#FFB51B] dark:text-[#FFB51B] light:text-[#92400E] font-bold mt-1">
-                  📞 {booking.mechanicPhone || '+91 98205 77112'}
+                  📞 {booking.mechanicPhone || 'Phone unavailable'}
                 </div>
               </div>
             </div>
@@ -654,7 +672,7 @@ export const TrackingScreen: React.FC<TrackingScreenProps> = ({
             </div>
             <div>
               <h3 className="text-base font-extrabold text-[#F1F5F9] font-heading">Calling {booking.mechanicName}...</h3>
-              <p className="text-xs text-[#94A3B8] mt-1">{booking.mechanicPhone || '+91 98205 77112'}</p>
+              <p className="text-xs text-[#94A3B8] mt-1">{booking.mechanicPhone || 'Phone unavailable'}</p>
               <p className="text-[11px] text-[#FFB51B] mt-2 font-mono">Simulated In-App Roadfix Voice Link Connected</p>
             </div>
             <button
