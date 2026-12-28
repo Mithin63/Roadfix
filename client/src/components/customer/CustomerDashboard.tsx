@@ -79,10 +79,14 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
       setActiveBooking(current || null);
 
       // Fetch nearby mechanics with real customer coordinates when available
-      const hasValidLoc = activeLocation?.isRealGps || activeLocation?.locationSource === 'manual_pin' || activeLocation?.locationSource === 'geocoded_address';
+      const hasValidLoc =
+        (activeLocation?.isRealGps || activeLocation?.locationSource === 'manual_pin' || activeLocation?.locationSource === 'geocoded_address') &&
+        typeof activeLocation.lat === 'number' &&
+        typeof activeLocation.lng === 'number' &&
+        isValidClientCoordinates(activeLocation.lat, activeLocation.lng);
       const mechRes = await api.getMechanics({
         isOnline: true,
-        ...(hasValidLoc && isValidClientCoordinates(activeLocation.lat, activeLocation.lng)
+        ...(hasValidLoc && typeof activeLocation.lat === 'number' && typeof activeLocation.lng === 'number'
           ? { customerLat: activeLocation.lat, customerLng: activeLocation.lng }
           : {})
       });
@@ -123,14 +127,12 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
 
 
 
-  const safeLocation = activeLocation || {
-    lat: 16.5062,
-    lng: 80.6480,
-    address: 'Live Location Active',
-    status: 'idle',
-    errorMsg: null,
-    isRealGps: false
-  };
+  const safeLocation = activeLocation;
+  const hasConfirmedLocation =
+    (safeLocation.isRealGps || safeLocation.locationSource === 'manual_pin' || safeLocation.locationSource === 'geocoded_address') &&
+    typeof safeLocation.lat === 'number' &&
+    typeof safeLocation.lng === 'number' &&
+    isValidClientCoordinates(safeLocation.lat, safeLocation.lng);
 
   return (
     <div className="space-y-6 pb-12">
@@ -464,7 +466,7 @@ export const CustomerDashboard: React.FC<CustomerDashboardProps> = ({
               <h3 className="text-base font-black text-white dark:text-white light:text-[#111215]">Active Certified Rescue Units</h3>
             </div>
             <span className="text-xs text-cyan-300 dark:text-cyan-300 light:text-[#0369A1] font-bold px-2.5 py-0.5 rounded-full bg-cyan-950/60 dark:bg-cyan-950/60 light:bg-sky-50 border border-cyan-500/40 dark:border-cyan-500/40 light:border-[#0284C7]">
-              ⚡ {nearbyMechanics.length} active mobile units on patrol near {(safeLocation.address || 'your area').split(',')[0]}
+              ⚡ {nearbyMechanics.length} active mobile units {hasConfirmedLocation ? `near ${(safeLocation.address || 'your area').split(',')[0]}` : 'online (enable GPS for distance)'}
             </span>
           </div>
 

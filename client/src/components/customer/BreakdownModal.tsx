@@ -81,23 +81,30 @@ export const BreakdownModal: React.FC<BreakdownModalProps> = ({
   // Wizard Step: 1 (Location) | 2 (Vehicle) | 3 (Problem) | 4 (AI Diagnosis) | 5 (Mechanic Match) | 6 (Confirm)
   const [currentStep, setCurrentStep] = useState(1);
 
+  const hasVerifiedActiveLocation =
+    typeof activeLocation.lat === 'number' &&
+    typeof activeLocation.lng === 'number' &&
+    isValidClientCoordinates(activeLocation.lat, activeLocation.lng) &&
+    (activeLocation.isRealGps || activeLocation.locationSource === 'manual_pin' || activeLocation.locationSource === 'geocoded_address');
+
   // Step 1: Location
-  const [locationAddress, setLocationAddress] = useState(activeLocation.address);
-  const [coords, setCoords] = useState<{ lat: number; lng: number }>({
-    lat: activeLocation.lat,
-    lng: activeLocation.lng
-  });
+  const [locationAddress, setLocationAddress] = useState(
+    hasVerifiedActiveLocation ? activeLocation.address : ''
+  );
+  const [coords, setCoords] = useState<{ lat: number; lng: number } | null>(
+    hasVerifiedActiveLocation && typeof activeLocation.lat === 'number' && typeof activeLocation.lng === 'number'
+      ? { lat: activeLocation.lat, lng: activeLocation.lng }
+      : null
+  );
   const [locationSource, setLocationSource] = useState<'gps' | 'manual_pin' | 'geocoded_address'>(
     activeLocation.locationSource === 'unverified' ? 'gps' : activeLocation.locationSource
   );
-  const [locationVerified, setLocationVerified] = useState<boolean>(
-    activeLocation.isRealGps || activeLocation.locationSource === 'manual_pin' || activeLocation.locationSource === 'geocoded_address'
-  );
+  const [locationVerified, setLocationVerified] = useState<boolean>(hasVerifiedActiveLocation);
   const [locationError, setLocationError] = useState<string | null>(null);
   const [isGeocoding, setIsGeocoding] = useState(false);
   const [addressDirty, setAddressDirty] = useState(false);
   const [verifiedCoords, setVerifiedCoords] = useState<{ lat: number; lng: number; address: string } | null>(
-    activeLocation.isRealGps || activeLocation.locationSource === 'manual_pin' || activeLocation.locationSource === 'geocoded_address'
+    hasVerifiedActiveLocation && typeof activeLocation.lat === 'number' && typeof activeLocation.lng === 'number'
       ? { lat: activeLocation.lat, lng: activeLocation.lng, address: activeLocation.address }
       : null
   );
@@ -157,16 +164,60 @@ export const BreakdownModal: React.FC<BreakdownModalProps> = ({
 
   // Sync coords if activeLocation changes from real GPS
   useEffect(() => {
-    if (activeLocation.lat && activeLocation.lng && activeLocation.isRealGps) {
-      setCoords({ lat: activeLocation.lat, lng: activeLocation.lng });
+    const lat = activeLocation.lat;
+    const lng = activeLocation.lng;
+    if (typeof lat === 'number' && typeof lng === 'number' && isValidClientCoordinates(lat, lng) && activeLocation.isRealGps) {
+      setCoords({ lat, lng });
       setLocationAddress(activeLocation.address);
       setLocationSource('gps');
       setLocationVerified(true);
       setAddressDirty(false);
-      setVerifiedCoords({ lat: activeLocation.lat, lng: activeLocation.lng, address: activeLocation.address });
+      setVerifiedCoords({ lat, lng, address: activeLocation.address });
       setLocationError(null);
     }
   }, [activeLocation]);
+
+  // Reset modal wizard & transient error state cleanly whenever opened
+  useEffect(() => {
+    if (!isOpen) return;
+    setCurrentStep(1);
+    setLocationError(null);
+    setVehiclesError(null);
+    setVehicleFormError(null);
+    setDiagnosis(null);
+    setDiagnosisError(null);
+    setMatchedMechanics([]);
+    setSelectedMechanic(null);
+    setMatchFallbackReason(null);
+    setMatchSuggestions([]);
+    setMatchCounts(null);
+    setMatchingError(null);
+    setBookingError(null);
+    setAddressDirty(false);
+    setProblemTypes(preselectedProblem ? [preselectedProblem] : []);
+
+    const lat = activeLocation.lat;
+    const lng = activeLocation.lng;
+    const verified =
+      typeof lat === 'number' &&
+      typeof lng === 'number' &&
+      isValidClientCoordinates(lat, lng) &&
+      (activeLocation.isRealGps || activeLocation.locationSource === 'manual_pin' || activeLocation.locationSource === 'geocoded_address');
+
+    if (verified && typeof lat === 'number' && typeof lng === 'number') {
+      setCoords({ lat, lng });
+      setLocationAddress(activeLocation.address);
+      setLocationSource(activeLocation.locationSource === 'unverified' ? 'gps' : activeLocation.locationSource);
+      setLocationVerified(true);
+      setVerifiedCoords({ lat, lng, address: activeLocation.address });
+    } else {
+      setCoords(null);
+      setLocationAddress('');
+      setLocationSource('gps');
+      setLocationVerified(false);
+      setVerifiedCoords(null);
+    }
+  }, [isOpen]);
 
   // Clean up speech recognition on modal close or unmount
   useEffect(() => {
@@ -270,7 +321,7 @@ export const BreakdownModal: React.FC<BreakdownModalProps> = ({
       setLocationError('You modified the address text. Click "Find on Map" or select a pin on the map to confirm the updated location before proceeding.');
       return;
     }
-    if (!isValidClientCoordinates(coords.lat, coords.lng)) {
+    if (!coords || !isValidClientCoordinates(coords.lat, coords.lng)) {
       setLocationError('Valid GPS coordinates are required. Enable GPS, search an address, or click on the map to pin.');
       return;
     }
@@ -468,6 +519,11 @@ export const BreakdownModal: React.FC<BreakdownModalProps> = ({
   // Run Matching
   const handleFindMechanics = async () => {
     if (isMatching || !diagnosis) return;
+    if (!coords || !isValidClientCoordinates(coords.lat, coords.lng)) {
+      setMatchingError('Confirmed breakdown coordinates are missing. Go back to Step 1 and enable GPS or click the map to pin.');
+      setCurrentStep(5);
+      return;
+    }
     setIsMatching(true);
     setMatchingError(null);
     setCurrentStep(5);
@@ -530,6 +586,11 @@ export const BreakdownModal: React.FC<BreakdownModalProps> = ({
 
     if (!user) {
       setBookingError('You must be signed in to submit a roadside request.');
+      return;
+    }
+
+    if (!coords || !isValidClientCoordinates(coords.lat, coords.lng)) {
+      setBookingError('Valid breakdown coordinates are required. Please go back to Step 1 and confirm your location on the map.');
       return;
     }
 
@@ -662,7 +723,7 @@ export const BreakdownModal: React.FC<BreakdownModalProps> = ({
                     : 'GPS Unavailable'}
                 </span>
                 <span className="font-mono text-slate-300">
-                  {coords.lat.toFixed(5)}, {coords.lng.toFixed(5)}
+                  {coords ? `${coords.lat.toFixed(5)}, ${coords.lng.toFixed(5)}` : 'Coordinates not set — enable GPS or click map to pin'}
                 </span>
                 {locationSource === 'gps' && activeLocation.accuracy !== undefined && (
                   <span className={`font-mono px-1.5 py-0.5 rounded ${
@@ -682,11 +743,20 @@ export const BreakdownModal: React.FC<BreakdownModalProps> = ({
               </div>
 
               {(activeLocation.status === 'denied' || activeLocation.status === 'unavailable') && !locationVerified && (
-                <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/40 text-amber-200 text-xs flex items-start gap-2">
-                  <AlertCircle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-                  <span>
-                    {activeLocation.errorMsg || 'GPS is unavailable.'} Enter an address and click <strong>Find on Map</strong>, or click directly on the map below to pin your breakdown location.
-                  </span>
+                <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/40 text-amber-200 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                  <div className="flex items-start gap-2">
+                    <AlertCircle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                    <span>
+                      {activeLocation.errorMsg || 'GPS is unavailable.'} Enter an address and click <strong>Find on Map</strong>, or click directly on the map below to pin your breakdown location.
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={detectLocation}
+                    className="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-[11px] shrink-0 self-start sm:self-auto"
+                  >
+                    Retry GPS
+                  </button>
                 </div>
               )}
 
@@ -700,9 +770,10 @@ export const BreakdownModal: React.FC<BreakdownModalProps> = ({
                     setLocationAddress(nextVal);
                     const matchesConfirmed =
                       Boolean(verifiedCoords) &&
+                      Boolean(coords) &&
                       nextVal.trim() === verifiedCoords!.address.trim() &&
-                      coords.lat === verifiedCoords!.lat &&
-                      coords.lng === verifiedCoords!.lng;
+                      coords!.lat === verifiedCoords!.lat &&
+                      coords!.lng === verifiedCoords!.lng;
                     setAddressDirty(!matchesConfirmed);
                     setLocationError(null);
                   }}
@@ -734,15 +805,15 @@ export const BreakdownModal: React.FC<BreakdownModalProps> = ({
 
               {/* Leaflet map with customer marker */}
               <MapLeaflet
-                center={[coords.lat, coords.lng]}
-                zoom={14}
-                customerPoint={{
+                center={coords ? [coords.lat, coords.lng] : [20.5937, 78.9629]}
+                zoom={coords ? 14 : 5}
+                customerPoint={coords ? {
                   lat: coords.lat,
                   lng: coords.lng,
                   title: 'Breakdown Site',
-                  subtitle: locationAddress,
+                  subtitle: locationAddress || 'Selected Location',
                   type: 'customer'
-                }}
+                } : undefined}
                 onLocationSelect={handleMapPinSelect}
                 height="320px"
               />
@@ -755,20 +826,22 @@ export const BreakdownModal: React.FC<BreakdownModalProps> = ({
                   >
                     Cancel Request
                   </button>
-                  <a
-                    href={`https://www.google.com/maps?q=${coords.lat},${coords.lng}`}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-amber-400 border border-amber-500/30 text-xs font-semibold flex items-center gap-1.5"
-                  >
-                    <MapPin className="w-3.5 h-3.5 text-red-400" />
-                    <span>Open in Google Maps ↗</span>
-                  </a>
+                  {coords && (
+                    <a
+                      href={`https://www.google.com/maps?q=${coords.lat},${coords.lng}`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-amber-400 border border-amber-500/30 text-xs font-semibold flex items-center gap-1.5"
+                    >
+                      <MapPin className="w-3.5 h-3.5 text-red-400" />
+                      <span>Open in Google Maps ↗</span>
+                    </a>
+                  )}
                 </div>
 
                 <button
                   type="button"
-                  disabled={addressDirty || isGeocoding || !locationVerified}
+                  disabled={addressDirty || isGeocoding || !locationVerified || !coords}
                   onClick={handleNextToVehicle}
                   className="px-6 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-50 disabled:cursor-not-allowed text-slate-950 font-bold text-xs flex items-center gap-2 transition-all shadow-lg shadow-amber-500/20"
                 >

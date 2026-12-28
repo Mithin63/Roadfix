@@ -142,6 +142,8 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onSuccess, onClose }) => {
   const hasResolvedGps =
     Boolean(activeLocation.isRealGps) &&
     activeLocation.locationSource === 'gps' &&
+    typeof activeLocation.lat === 'number' &&
+    typeof activeLocation.lng === 'number' &&
     isValidClientCoordinates(activeLocation.lat, activeLocation.lng);
 
   const handleRegisterSubmit = async (e: React.FormEvent) => {
@@ -149,7 +151,10 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onSuccess, onClose }) => {
     setErrorMsg(null);
     setSuccessMsg(null);
 
-    if (!hasResolvedGps) {
+    const gpsLat = activeLocation.lat;
+    const gpsLng = activeLocation.lng;
+
+    if (!hasResolvedGps || typeof gpsLat !== 'number' || typeof gpsLng !== 'number') {
       if (activeLocation.status === 'denied') {
         setErrorMsg(
           'Location permission is required to register with accurate GPS coordinates. Please allow browser location access and click "Retry GPS" below.'
@@ -187,8 +192,8 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onSuccess, onClose }) => {
         password: regPassword,
         role: regRole,
         address: regAddress.trim() || activeLocation.address,
-        lat: activeLocation.lat,
-        lng: activeLocation.lng,
+        lat: gpsLat,
+        lng: gpsLng,
         vehicleType: vehicleData.type || 'car',
         vehicleMake: vehicleData.make,
         vehicleModel: vehicleData.model,
@@ -252,7 +257,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onSuccess, onClose }) => {
             >
               <MapPin className={`w-3.5 h-3.5 shrink-0 ${isDark ? 'text-[#38BDF8]' : 'text-[#FF6B00]'}`} />
               <span className="truncate max-w-[130px] sm:max-w-[210px]">
-                {activeLocation?.address || 'Gowdapalem, Chebrolu, Guntur'}
+                {activeLocation?.address || 'Detecting live GPS...'}
               </span>
             </button>
           </div>
@@ -1261,7 +1266,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onSuccess, onClose }) => {
                       <div className="flex items-center gap-1.5 min-w-0">
                         <MapPin className="w-3.5 h-3.5 shrink-0" />
                         <span className="truncate font-bold">
-                          {hasResolvedGps
+                          {hasResolvedGps && activeLocation.lat !== null && activeLocation.lng !== null
                             ? `${activeLocation.address} (${activeLocation.lat.toFixed(4)}, ${activeLocation.lng.toFixed(4)})`
                             : activeLocation.status === 'detecting'
                             ? 'Detecting live GPS coordinates...'

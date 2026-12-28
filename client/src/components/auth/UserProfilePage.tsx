@@ -199,7 +199,7 @@ export const UserProfilePage: React.FC<UserProfilePageProps> = ({
               </span>
               <span className="flex items-center gap-1 text-slate-300">
                 <MapPin className="w-3.5 h-3.5 text-amber-400" />
-                {user.address || 'Mumbai, Maharashtra'}
+                {user.address || 'Address not set'}
               </span>
             </div>
           </div>

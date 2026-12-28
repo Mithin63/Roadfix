@@ -6,8 +6,8 @@ import { reverseGeocodeCoords, isValidClientCoordinates } from '../utils/geo';
 export type LocationPermissionStatus = 'idle' | 'detecting' | 'success' | 'denied' | 'unavailable';
 
 export interface ActiveLocation {
-  lat: number;
-  lng: number;
+  lat: number | null;
+  lng: number | null;
   address: string;
   accuracy?: number;
   timestamp?: number;
@@ -47,10 +47,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [notifications, setNotifications] = useState<Notification[]>([]);
   const [unreadNotifCount, setUnreadNotifCount] = useState(0);
 
-  // Single Source of Truth for Location State (defaults to Mumbai map center until real GPS or manual pin)
+  // Single Source of Truth for Location State (no hardcoded fallback coordinates until real GPS or manual pin)
   const [activeLocation, setActiveLocationState] = useState<ActiveLocation>({
-    lat: 19.0760,
-    lng: 72.8777,
+    lat: null,
+    lng: null,
     address: 'Detecting live GPS location...',
     status: 'idle',
     errorMsg: null,
@@ -63,21 +63,30 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setActiveLocationState(prev => ({
       ...prev,
       ...loc,
+      lat: valid ? loc.lat : null,
+      lng: valid ? loc.lng : null,
       timestamp: loc.timestamp ?? Date.now(),
       status: valid ? (loc.status || 'success') : 'unavailable',
       errorMsg: valid ? (loc.errorMsg !== undefined ? loc.errorMsg : null) : 'Invalid coordinates selected.',
-      locationSource: loc.locationSource || (loc.isRealGps ? 'gps' : 'manual_pin')
+      locationSource: valid ? (loc.locationSource || (loc.isRealGps ? 'gps' : 'manual_pin')) : 'unverified'
     }));
   };
 
   const detectLocation = async (): Promise<void> => {
     if (!('geolocation' in navigator)) {
-      setActiveLocationState(prev => ({
-        ...prev,
-        status: 'unavailable',
-        errorMsg: 'Geolocation is not supported by your browser. Please select your location manually on the map.',
-        isRealGps: false
-      }));
+      setActiveLocationState(prev => {
+        const hasManualPin = prev.locationSource === 'manual_pin' || prev.locationSource === 'geocoded_address';
+        return {
+          ...prev,
+          lat: hasManualPin ? prev.lat : null,
+          lng: hasManualPin ? prev.lng : null,
+          address: hasManualPin ? prev.address : 'GPS unsupported — pin location manually on map',
+          status: 'unavailable',
+          errorMsg: 'Geolocation is not supported by your browser. Please select your location manually on the map.',
+          isRealGps: false,
+          locationSource: hasManualPin ? prev.locationSource : 'unverified'
+        };
+      });
       return;
     }
 
@@ -96,12 +105,19 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           const timestamp = pos.timestamp || Date.now();
 
           if (!isValidClientCoordinates(lat, lng)) {
-            setActiveLocationState(prev => ({
-              ...prev,
-              status: 'unavailable',
-              errorMsg: 'GPS returned invalid coordinates. Please select your location manually on the map.',
-              isRealGps: false
-            }));
+            setActiveLocationState(prev => {
+              const hasManualPin = prev.locationSource === 'manual_pin' || prev.locationSource === 'geocoded_address';
+              return {
+                ...prev,
+                lat: hasManualPin ? prev.lat : null,
+                lng: hasManualPin ? prev.lng : null,
+                address: hasManualPin ? prev.address : 'GPS returned invalid coordinates — pin manually on map',
+                status: 'unavailable',
+                errorMsg: 'GPS returned invalid coordinates. Please select your location manually on the map.',
+                isRealGps: false,
+                locationSource: hasManualPin ? prev.locationSource : 'unverified'
+              };
+            });
             resolve();
             return;
           }
@@ -137,12 +153,19 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             status = 'unavailable';
           }
 
-          setActiveLocationState(prev => ({
-            ...prev,
-            status,
-            errorMsg: message,
-            isRealGps: false
-          }));
+          setActiveLocationState(prev => {
+            const hasManualPin = prev.locationSource === 'manual_pin' || prev.locationSource === 'geocoded_address';
+            return {
+              ...prev,
+              lat: hasManualPin ? prev.lat : null,
+              lng: hasManualPin ? prev.lng : null,
+              address: hasManualPin ? prev.address : (status === 'denied' ? 'Location permission denied' : 'GPS location unavailable'),
+              status,
+              errorMsg: message,
+              isRealGps: false,
+              locationSource: hasManualPin ? prev.locationSource : 'unverified'
+            };
+          });
           resolve();
         },
         { enableHighAccuracy: true, timeout: 10000, maximumAge: 0 }
@@ -233,7 +256,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const res = await api.updateProfile({ ...updates, id: user.id });
     if (res.user) {
       setUser(res.user);
-      if (res.user.lat && res.user.lng && updates.address) {
+      if (typeof res.user.lat === 'number' && typeof res.user.lng === 'number' && isValidClientCoordinates(res.user.lat, res.user.lng) && updates.address) {
         setActiveLocation({
           lat: res.user.lat,
           lng: res.user.lng,
