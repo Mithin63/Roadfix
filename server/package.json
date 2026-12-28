@@ -5,7 +5,7 @@
   "main": "dist/server.js",
   "scripts": {
     "dev": "tsx watch --ignore \"**/data/**\" src/server.ts",
-    "build": "npm --prefix ../client install && npm --prefix ../client run build && tsc",
+    "build": "npm install --include=dev && npm --prefix ../client install --include=dev && npm --prefix ../client run build && npx tsc",
     "test": "tsx src/test_system.ts",
     "start": "node dist/server.js"
   },
